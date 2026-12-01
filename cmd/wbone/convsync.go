@@ -8,6 +8,9 @@
 // 因此把历史统一归到当前账号是稳定有效的：切换账号时改一次 user_id，
 // 所有历史就都回到侧栏里。
 //
+// 归的是两处：sessions.user_id（会话本身）和 spaces.user_id（对话分组）。
+// 少归后者，分组就留在旧账号名下——侧栏看不见分组、里面的会话掉出来。
+//
 // 只处理 transport='local'。transport='cloud' 的会话属于云端账号数据，
 // 改本地反而会和云端拉取冲突。
 package main
@@ -203,11 +206,43 @@ func claimConversations(uid string) (int, error) {
 		return 0, err
 	}
 	n := d.changes()
+
+	// 分组（spaces）必须跟着一起搬。
+	//
+	// 新版客户端把"对话分组 / 空间"单独放进 spaces 表，侧栏用
+	//   JOIN spaces sp ON sp.id = s.space_id AND sp.user_id = s.user_id
+	// 关联，列表本身也按 spaces.user_id 过滤。只改 sessions.user_id 的话，
+	// 会话归了新账号、分组还挂在旧账号名下：分组整体从侧栏消失，里面的
+	// 会话掉到"未分组"——正好是"只有部分账号有分组、而且残缺"的样子。
+	//
+	// 老版本客户端没有这张表，所以先探一下，别让整次同步因为一条
+	// "no such table" 回滚掉。
+	//
+	// 即便表在、结构变了导致 UPDATE 失败，也只记一笔不中止事务：搬会话是
+	// 这个功能的本职，不能因为分组搬不动就一起废掉——那等于把 v1.0.16 及
+	// 以前能用的行为也弄坏了。失败的那条语句不会影响事务里已执行的会话更新。
+	if hasTable(d, "spaces") {
+		q := fmt.Sprintf(`UPDATE spaces SET user_id = '%s'
+			WHERE transport = 'local' AND (user_id IS NULL OR user_id <> '%s')`,
+			escapeSQL(uid), escapeSQL(uid))
+		if err := d.exec(q); err != nil {
+			logf("对话同步：分组迁移失败（会话已迁，不影响使用）：%v", err)
+		}
+	}
+
 	if err := d.exec("COMMIT"); err != nil {
 		_ = d.exec("ROLLBACK")
 		return 0, err
 	}
 	return n, nil
+}
+
+// hasTable 判断库里有没有这张表。
+func hasTable(d *sqliteDB, name string) bool {
+	rows, err := queryRows(d, fmt.Sprintf(
+		"SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '%s'",
+		escapeSQL(name)))
+	return err == nil && len(rows) > 0
 }
 
 func escapeSQL(s string) string {
