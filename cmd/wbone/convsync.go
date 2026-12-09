@@ -128,17 +128,22 @@ type convStat struct {
 	Count int    `json:"count"`
 }
 
-// convSummary 是"本地一共有多少条对话、分别挂在谁名下"。
+// convSummary 是"本地一共有多少条对话、分别挂在谁名下"，以及空间分组的情况。
+//
+// 5.12 起侧栏按空间分组，空间表也带 user_id：会出现「会话条数全在当前账号下，
+// 但空间还挂在别的账号」的假安全状态（侧栏依然看不到历史），所以分开统计。
 type convSummary struct {
-	Total   int        `json:"total"`
-	ByUID   []convStat `json:"by_uid"`
-	DBPath  string     `json:"db_path"`
-	Missing bool       `json:"missing"`
+	Total      int        `json:"total"`
+	ByUID      []convStat `json:"by_uid"`
+	SpaceTotal int        `json:"space_total"`
+	Spaces     []convStat `json:"spaces_by_uid"`
+	DBPath     string     `json:"db_path"`
+	Missing    bool       `json:"missing"`
 }
 
 // scanConversations 只读统计，不改任何东西。
 func scanConversations() convSummary {
-	out := convSummary{ByUID: []convStat{}, DBPath: workbuddyDBPath()}
+	out := convSummary{ByUID: []convStat{}, Spaces: []convStat{}, DBPath: workbuddyDBPath()}
 	if _, err := os.Stat(out.DBPath); err != nil {
 		out.Missing = true
 		return out
@@ -165,49 +170,108 @@ func scanConversations() convSummary {
 		out.ByUID = append(out.ByUID, convStat{UID: r[0], Count: n})
 		out.Total += n
 	}
+
+	// 空间分组（5.12+）。口径与客户端一致：本地 + 未删除（deleted_at 为 NULL 或负数）。
+	if tableExists(d, "spaces") {
+		srows, err := queryRows(d, `SELECT COALESCE(user_id, ''), COUNT(*) FROM spaces
+			WHERE transport = 'local' AND (deleted_at IS NULL OR deleted_at < 0)
+			GROUP BY 1 ORDER BY 2 DESC`)
+		if err == nil {
+			for _, r := range srows {
+				if len(r) < 2 {
+					continue
+				}
+				n := 0
+				fmt.Sscanf(r[1], "%d", &n)
+				out.Spaces = append(out.Spaces, convStat{UID: r[0], Count: n})
+				out.SpaceTotal += n
+			}
+		}
+	}
 	return out
+}
+
+// claimResult 一次归户改动的条数：sessions 与 spaces 分开统计。
+type claimResult struct {
+	Sessions int    `json:"sessions"`
+	Spaces   int    `json:"spaces"`
+	SpaceErr string `json:"space_error,omitempty"` // 空间归户失败原因（会话已归户）
 }
 
 // claimConversations 把全部本地会话归到 uid 名下，返回改动条数。
 //
 // 会先把数据库整份备份一次（只在确实要改动时才备份），出问题可以还原。
-func claimConversations(uid string) (int, error) {
-	if !uidPattern.MatchString(uid) {
-		return 0, fmt.Errorf("账号标识不合法：%s", uid)
-	}
+func claimConversations(uid string) (claimResult, error) {
 	path := workbuddyDBPath()
 	if _, err := os.Stat(path); err != nil {
-		return 0, fmt.Errorf("没找到对话数据库，先打开一次 WorkBuddy 再来")
+		return claimResult{}, fmt.Errorf("没找到对话数据库，先打开一次 WorkBuddy 再来")
 	}
-
 	// 先备份：这是唯一会被改写的文件，留一份退路。
 	if err := backupDBOnce(path); err != nil {
-		return 0, err
+		return claimResult{}, err
 	}
+	return claimConversationsAt(path, uid)
+}
 
+// claimConversationsAt 在指定库上做归户（测试用临时库直接调这里，不走备份）。
+//
+// 为什么要同时改两张表：WorkBuddy 5.12 起侧栏改成「空间（spaces）优先」——
+// spaces 表自己也带 user_id，空间列表按 `user_id = 当前账号` 过滤，空间里的
+// 会话再按 (user_id, space_id) 索引取。只改 sessions.user_id 会让会话留在
+// 旧账号的空间里，侧栏一个都看不到（这正是「同步对话失效」的原因）。
+func claimConversationsAt(path, uid string) (claimResult, error) {
+	var res claimResult
+	if !uidPattern.MatchString(uid) {
+		return res, fmt.Errorf("账号标识不合法：%s", uid)
+	}
 	d, err := openSQLite(path)
 	if err != nil {
-		return 0, err
+		return res, err
 	}
 	defer d.close()
 
 	// WAL 模式下并发的读不会挡写；用 IMMEDIATE 明确拿写锁，避免半路被别人插进来。
 	if err := d.exec("BEGIN IMMEDIATE"); err != nil {
-		return 0, err
+		return res, err
 	}
+	fail := func(err error) (claimResult, error) {
+		_ = d.exec("ROLLBACK")
+		return claimResult{}, err
+	}
+
 	q := fmt.Sprintf(`UPDATE sessions SET user_id = '%s'
 		WHERE transport = 'local' AND (user_id IS NULL OR user_id <> '%s')`,
 		escapeSQL(uid), escapeSQL(uid))
 	if err := d.exec(q); err != nil {
-		_ = d.exec("ROLLBACK")
-		return 0, err
+		return fail(err)
 	}
-	n := d.changes()
+	res.Sessions = d.changes()
+
+	// 空间归户：老版本客户端没有这张表，有才改（不能因为缺表把整个同步判失败）。
+	// 万一改不动（列名变化等），只降级成「和旧版一样只归会话」，并在结果里带出原因，
+	// 不做整体回滚——否则用户连原有的会话归户都拿不到。
+	if tableExists(d, "spaces") {
+		sq := fmt.Sprintf(`UPDATE spaces SET user_id = '%s'
+			WHERE transport = 'local' AND (user_id IS NULL OR user_id <> '%s')`,
+			escapeSQL(uid), escapeSQL(uid))
+		if err := d.exec(sq); err != nil {
+			res.SpaceErr = err.Error()
+			logf("对话同步：空间归户失败（会话已归户）：%v", err)
+		} else {
+			res.Spaces = d.changes()
+		}
+	}
+
 	if err := d.exec("COMMIT"); err != nil {
-		_ = d.exec("ROLLBACK")
-		return 0, err
+		return fail(err)
 	}
-	return n, nil
+	return res, nil
+}
+
+// tableExists 判断表是否存在（sqlite_master 只读查询，量极小）。
+func tableExists(d *sqliteDB, name string) bool {
+	rows, err := queryRows(d, "SELECT name FROM sqlite_master WHERE type='table' AND name='"+escapeSQL(name)+"'")
+	return err == nil && len(rows) > 0
 }
 
 func escapeSQL(s string) string {
@@ -322,10 +386,9 @@ func syncAfterSwitch(uid string) {
 	if !readPrefs().ShareConversations {
 		return
 	}
-	n, err := claimConversations(uid)
+	res, err := claimConversations(uid)
 	if err != nil {
 		logf("对话同步失败：%v", err)
 		return
 	}
-	logf("对话同步：%d 条本地会话已归到 %s", n, shortUID(uid))
-}
+	logf("对话同步：%d 条本地会话、%d 个空间已归到 %s", res.Sessions, res.Spaces, shortUID(uid))}

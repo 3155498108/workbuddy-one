@@ -221,7 +221,7 @@ func registerAccounts(mux *http.ServeMux) {
 			// 客户端握着数据库又在内存里缓存着会话列表，改完必须重启才会重新读。
 			killClient()
 		}
-		n, err := claimConversations(uid)
+		res, err := claimConversations(uid)
 		if err == nil && (wasRunning || readPrefs().ShareConversations) {
 			_ = restartClient()
 		}
@@ -233,10 +233,18 @@ func registerAccounts(mux *http.ServeMux) {
 		if who == "" {
 			who = shortUID(uid)
 		}
+		msg := fmt.Sprintf("已把 %d 条对话归到「%s」名下", res.Sessions, who)
+		if res.Spaces > 0 {
+			msg = fmt.Sprintf("已把 %d 条对话、%d 个空间归到「%s」名下", res.Sessions, res.Spaces, who)
+		}
+		if res.SpaceErr != "" {
+			msg += "（空间归户失败：" + res.SpaceErr + "，历史可能仍分组在旧账号下）"
+		}
 		writeJSON(w, map[string]any{
 			"ok":      true,
-			"changed": n,
-			"message": fmt.Sprintf("已把 %d 条对话归到「%s」名下", n, who),
+			"changed": res.Sessions,
+			"spaces":  res.Spaces,
+			"message": msg,
 		})
 	})
 	mux.HandleFunc("POST /accounts/api/focus", func(w http.ResponseWriter, r *http.Request) {

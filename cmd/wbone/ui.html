@@ -672,12 +672,19 @@ function renderConvs() {
   const others = c.by_uid
     .filter(x => !cur || x.uid !== cur.uid)
     .reduce((s, x) => s + x.count, 0);
+  // 5.12 起侧栏按「空间」分组：会话归户了、空间没归户时，历史照样看不到。
+  const spaceList = c.spaces_by_uid || [];
+  const spaceOthers = spaceList
+    .filter(x => !cur || x.uid !== cur.uid)
+    .reduce((s, x) => s + x.count, 0);
 
   tag.textContent = `本地 ${c.total} 条`;
   if (!c.total) {
     desc.textContent = "本地还没有对话记录";
   } else if (others > 0) {
     desc.textContent = `当前账号能看到 ${mine ? mine.count : 0} 条，另有 ${others} 条挂在其他账号下——开启开关或点「立即同步」合并过来`;
+  } else if (spaceOthers > 0) {
+    desc.textContent = `对话都在当前账号名下，但还有 ${spaceOthers} 个空间分组挂在其他账号——侧栏会看不到它们，点「立即同步」合并`;
   } else {
     desc.textContent = `全部 ${c.total} 条都在当前账号名下，换号后开启开关即可继续看到`;
   }
