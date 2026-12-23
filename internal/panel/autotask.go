@@ -16,6 +16,7 @@
 //   - Hp_Appearance：appearance/set + appearance_skin_apply 事件（两账号实测）
 //   - skill_share（分享技能给好友，11-18 截止）：skill_share_channel_action 事件
 //     （两账号实测：单发即点亮，无需真实分享码）
+//   - Buddy_APP_Click（体验「发现应用」）：buddyapp 五连（enter_click isFirstPage 布尔）
 //
 // 仍未破解：skill_1（疑似要求真实 Skill 工具调用）。
 // 不做：Expert_lighthouse（需真实连接器授权）、Expert_Philanthropy（真实捐款）。
@@ -79,6 +80,11 @@ var autoActions = []autoAction{
 	{
 		TaskCode: "Buddy_App_QQ",
 		Desc:     "上报「进入企鹅教师助手」事件链（已验证：纯 API 可点亮）",
+		run:      runBuddyApp,
+	},
+	{
+		TaskCode: "Buddy_APP_Click",
+		Desc:     "上报「发现应用」进入事件链（buddyapp 五连，已验证：两账号点亮）",
 		run:      runBuddyApp,
 	},
 	{
@@ -859,17 +865,27 @@ func runRichMeow(p *Panel, a *auth.Auth) (string, error) {
 	return "已按桌面端指纹上报完整对话事件链（agent_task_created→chat_response）", nil
 }
 
-// runBuddyApp 完成 Buddy_App / Buddy_App_QQ（进入 Buddy 应用）。
+// runBuddyApp 完成 Buddy_App / Buddy_App_QQ / Buddy_APP_Click（进入 Buddy 应用）。
 // 2026-09-12 两账号实测：buddyapp 五连事件（discover→show→enter→auth_confirm→
 // bind_skip）以 workbuddy-desktop 指纹上报即点亮，服务端不校验真实授权。
 // 用企鹅教师助手（Buddy_App_QQ 判据应用）作载体，同一组事件同时满足
-// Buddy_App「进入任一应用」——两个表项共用本 run，幂等由任务状态跳过兜底。
+// Buddy_App「进入任一应用」与 Buddy_APP_Click「发现应用」——共用本 run，幂等由
+// 任务状态跳过兜底。
+//
+// 2026-12-23 实测补充：Buddy_APP_Click 必须先 accept（不 accept 只报事件不进进度），
+// accept 后单发一条 buddyapp_enter_click(isFirstPage 布尔) 即 0/0→1/1。
 func runBuddyApp(p *Panel, a *auth.Auth) (string, error) {
+	// 报名（失败不阻塞：老任务 Buddy_App/QQ 无须 accept 也能点亮，这里只兜底新任务）。
+	for _, code := range []string{"Buddy_APP_Click", "Buddy_App", "Buddy_App_QQ"} {
+		if err := p.cfg.Upstream.AcceptTasks(a, []string{code}); err != nil {
+			log.Printf("panel: accept %s: %v（继续上报事件）", code, err)
+		}
+	}
 	events := upstream.DesktopBuddyAppSequence("cb_y5Dy46tPQGGWtueMxXbe", "企鹅教师助手")
 	if err := p.cfg.Upstream.ReportDesktopEvent(a, events...); err != nil {
 		return "", err
 	}
-	return "已上报 buddyapp 进入五连事件（同时覆盖 Buddy_App 与 Buddy_App_QQ）", nil
+	return "已上报 buddyapp 进入五连事件（覆盖 Buddy_App / Buddy_App_QQ / Buddy_APP_Click）", nil
 }
 
 // runAutomationCreate 完成 automation_1（设置自动化任务）。

@@ -229,6 +229,11 @@ func (c *Client) SetAppearanceTheme(a *auth.Auth, resourceKey string) error {
 // Buddy_App 与 Buddy_App_QQ）：discover → show → enter_click → auth_confirm →
 // bindaccount_skip。buddyID 固定用企鹅教师助手 cb_y5Dy46tPQGGWtueMxXbe
 // （Buddy_App_QQ 的判据应用），同时满足 Buddy_App「进入任一应用」。
+//
+// 2026-12-23 客户端 5.13.1 复核：buddyapp_enter_click 的 isFirstPage 改成布尔
+// （客户端 toBuddyAppFirstEnter 返回 true/false），旧版写的字符串 "1" 会被服务端
+// 格式校验丢弃（code 10001 dropped=1），整批上报报错。新任务 Buddy_APP_Click
+// （发现应用）也吃这一条。
 func DesktopBuddyAppSequence(buddyID, buddyName string) []DesktopEvent {
 	mk := func(code string, extra map[string]any) DesktopEvent {
 		ev := DesktopEvent{
@@ -243,7 +248,7 @@ func DesktopBuddyAppSequence(buddyID, buddyName string) []DesktopEvent {
 	return []DesktopEvent{
 		mk("buddyapp_discover_click", nil),
 		mk("buddyapp_show", map[string]any{"elementId": buddyID, "elementName": buddyName, "position": 2}),
-		mk("buddyapp_enter_click", map[string]any{"elementId": buddyID, "elementName": buddyName, "position": 2, "isFirstPage": "1"}),
+		mk("buddyapp_enter_click", map[string]any{"elementId": buddyID, "elementName": buddyName, "position": 2, "isFirstPage": true}),
 		mk("buddyapp_auth_confirm_click", map[string]any{"elementId": buddyID, "elementName": buddyName}),
 		mk("buddyapp_bindaccount_skip_click", map[string]any{"elementId": buddyID, "elementName": buddyName}),
 	}

@@ -1,13 +1,13 @@
 # 更新日志
 
-覆盖 2026-10-21 至 2026-11-14，共 **v1.0.3 → v1.0.16** 十四个版本。
+覆盖 2026-10-21 至 2026-12-23，共 **v1.0.3 → v1.0.18** 十六个版本。
 其中 10-24 一天发了七个，全部由真实故障驱动——每个版本对应一个用户实际遇到的问题。
 
 四条主线：
 1. **自动更新从「有」到「真能用」**（v1.0.3 → v1.0.8，连续修了五个独立 bug）
 2. **登录态寿命可视化**（v1.0.9 / v1.0.14 / v1.0.15）
 3. **启动与切号稳定性**（v1.0.10 闪退、v1.0.11 切不回去 + 端口占用）
-4. **任务中心跟上活动任务**（v1.0.12 无畏契约 + 猫猫旅行、v1.0.16 分享技能）
+4. **任务中心跟上活动任务**（v1.0.12 无畏契约 + 猫猫旅行、v1.0.16 分享技能、v1.0.18 发现应用）
 
 > 本文件与 GitHub Releases 已同步：总览表发布在
 > [v1.0.10](https://github.com/3155498108/workbuddy-one/releases/tag/v1.0.10)
@@ -34,6 +34,35 @@
 | v1.0.15 | 10-30 09:30 | 改进 | 卡片直接标「N 天未续期 · 建议先切过去打开一次」（≥3 天） |
 | v1.0.16 | 11-14 16:xx | 新功能 | 支持新任务「分享一个技能给好友」（skill_share，11-18 截止） |
 | v1.0.17 | 12-10 07:xx | 修 bug | 修 5.12 客户端对话同步失效：空间表也要一起归户 |
+| v1.0.18 | 12-23 11:xx | 新功能 | 支持新任务「体验 WorkBuddy『发现应用』」（Buddy_APP_Click）+ 修 enter_click 字段 |
+
+---
+
+## v1.0.18 — 支持活动任务「体验 WorkBuddy『发现应用』」
+
+**来源**：用户反馈新任务（客户端 5.12.3+）——「点击左上角『发现应用』进入任意一个
+Buddy 应用」。任务中心此前扫不到。
+
+**逆向与实测**（客户端 5.13.1 asar + 两账号真机）
+
+1. 任务 code `Buddy_APP_Click`，`jump_url=workbuddy://home?openBuddySwitcher=true`，
+   `target/current` 为 0，事件型判定
+2. 判据是 buddyapp 事件链里的 `buddyapp_enter_click`（与老任务 Buddy_App 同链：
+   discover_click → show → enter_click）；**必须先 accept**，不 accept 只报事件不进进度
+3. **关键变化**：5.13.1 里 `isFirstPage` 从字符串 `"1"` 改成了布尔 `true`，
+   旧格式会被服务端格式校验整条丢弃（`code 10001 dropped=1`），整批上报直接报错
+   —— 也就是说老的 Buddy_App / Buddy_App_QQ 事件链在 5.13 客户端下也一并坏了
+4. accept 后单发一条 `buddyapp_enter_click`（布尔版）即 0/0 → 1/1，两账号各领到
+   +50 积分 +5 能量
+
+**改了什么**
+
+- `DesktopBuddyAppSequence`：`isFirstPage: true`（布尔），修复整批被丢
+- 动作码表新增 `Buddy_APP_Click`（复用 `runBuddyApp`），任务中心可扫描/一键完成
+- `runBuddyApp` 内先对 Buddy_APP_Click / Buddy_App / Buddy_App_QQ 报名（失败不阻塞）
+- 新增 2 个测试：enter_click 布尔类型回归 + 三个 Buddy 任务都还在码表里
+
+**边界**：活动随时可能下线；老任务 Buddy_App → Buddy_App_QQ → Buddy_APP_Click 共用一组事件。
 
 ---
 
