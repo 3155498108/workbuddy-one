@@ -3,9 +3,7 @@
 //  1. 下载用「停滞检测」而不是「总时长上限」。v1.0.3 起更新失败全是
 //     Client.Timeout=20s 把慢速下载从中间掐断（context deadline exceeded
 //     ... while reading body）。
-//  2. 解包认名字要扛住 Windows 的反斜杠分隔符。path.Base 只认 `/`，
-//     "dir\WorkBuddyOne.exe" 会被当成名字里带反斜杠的文件，于是包明明是好的
-//     却报「安装包里没有 WorkBuddyOne.exe」。
+//  2. 解包认名字要扛住反斜杠分隔符，并校验 Mach-O 文件头（macOS 版）。
 package main
 
 import (
@@ -22,15 +20,15 @@ import (
 	"time"
 )
 
-// fakeExe 造一个能过 PE 头校验和体积下限的假程序。
+// fakeExe 造一个能过 Mach-O 文件头校验和体积下限的假程序（64 位小端魔数）。
 func fakeExe(size int) []byte {
 	b := bytes.Repeat([]byte{0x90}, size)
-	b[0], b[1] = 'M', 'Z'
+	copy(b, []byte{0xcf, 0xfa, 0xed, 0xfe})
 	return b
 }
 
 // writeZip 按给定的「条目名 → 内容」写一个 zip。名字原样写入，
-// 所以可以造出反斜杠分隔符这种 Windows 打包工具的真实产物。
+// 所以可以造出反斜杠分隔符这种打包工具的真实产物。
 func writeZip(t *testing.T, path string, entries map[string][]byte, order []string) {
 	t.Helper()
 	f, err := os.Create(path)
@@ -55,10 +53,11 @@ func writeZip(t *testing.T, path string, entries map[string][]byte, order []stri
 
 func TestZipBaseHandlesBothSeparators(t *testing.T) {
 	cases := map[string]string{
-		`WorkBuddyOne.exe`:                           "WorkBuddyOne.exe",
-		`WorkBuddyOne-v1.0.5-win64/WorkBuddyOne.exe`: "WorkBuddyOne.exe",
-		`WorkBuddyOne-v1.0.5-win64\WorkBuddyOne.exe`: "WorkBuddyOne.exe",
-		`a\b\c.exe`: "c.exe",
+		`WorkBuddyOne`:                                 "WorkBuddyOne",
+		`WorkBuddyOne-v1.0.5-macos/WorkBuddyOne`:       "WorkBuddyOne",
+		`WorkBuddyOne-v1.0.5-macos\WorkBuddyOne`:       "WorkBuddyOne",
+		`WorkBuddyOne.app/Contents/MacOS/WorkBuddyOne`: "WorkBuddyOne",
+		`a\b\c`: "c",
 	}
 	for in, want := range cases {
 		if got := zipBase(in); got != want {
@@ -67,13 +66,12 @@ func TestZipBaseHandlesBothSeparators(t *testing.T) {
 	}
 }
 
-// TestExtractExeBackslashSeparator 是这个 bug 的回归测试：
-// 旧实现用 path.Base 直接比，反斜杠包一定报「安装包里没有 WorkBuddyOne.exe」。
+// TestExtractExeBackslashSeparator 反斜杠分隔的包也要能解出程序。
 func TestExtractExeBackslashSeparator(t *testing.T) {
 	dir := t.TempDir()
 	zp := filepath.Join(dir, "pkg.zip")
 	exe := fakeExe(updateMinExeBytes + 16)
-	name := `WorkBuddyOne-v1.0.5-win64\WorkBuddyOne.exe`
+	name := `WorkBuddyOne-v1.0.5-macos\WorkBuddyOne`
 	writeZip(t, zp, map[string][]byte{
 		name:         exe,
 		`README.txt`: []byte("hi"),
@@ -81,7 +79,7 @@ func TestExtractExeBackslashSeparator(t *testing.T) {
 
 	staged, err := extractExe(zp, dir)
 	if err != nil {
-		t.Fatalf("反斜杠分隔的包应当能解出 exe，却报错：%v", err)
+		t.Fatalf("反斜杠分隔的包应当能解出程序，却报错：%v", err)
 	}
 	got, err := os.ReadFile(staged)
 	if err != nil {
@@ -93,50 +91,70 @@ func TestExtractExeBackslashSeparator(t *testing.T) {
 	if !bytes.Equal(got, exe) {
 		t.Error("取出的内容和包里不一致")
 	}
+	st, _ := os.Stat(staged)
+	if st.Mode()&0o111 == 0 {
+		t.Error("解出的程序必须带可执行位，否则换上去起不来")
+	}
 }
 
-// TestExtractExeCaseInsensitive 文件名规则在 Windows 上不区分大小写。
+// TestExtractExeFromAppBundle zip 里是 .app 包时，按 basename 找到包内可执行文件。
+func TestExtractExeFromAppBundle(t *testing.T) {
+	dir := t.TempDir()
+	zp := filepath.Join(dir, "pkg.zip")
+	exe := fakeExe(updateMinExeBytes + 8)
+	writeZip(t, zp, map[string][]byte{
+		`WorkBuddyOne.app/Contents/Info.plist`:         []byte("plist"),
+		`WorkBuddyOne.app/Contents/MacOS/WorkBuddyOne`: exe,
+		`__MACOSX/WorkBuddyOne.app/._WorkBuddyOne`:     []byte("junk"),
+	}, []string{`WorkBuddyOne.app/Contents/Info.plist`, `WorkBuddyOne.app/Contents/MacOS/WorkBuddyOne`, `__MACOSX/WorkBuddyOne.app/._WorkBuddyOne`})
+
+	if _, err := extractExe(zp, dir); err != nil {
+		t.Fatalf(".app 包内的可执行文件应能取出，却报错：%v", err)
+	}
+}
+
+// TestExtractExeCaseInsensitive 文件名不区分大小写（APFS 默认也不区分）。
 func TestExtractExeCaseInsensitive(t *testing.T) {
 	dir := t.TempDir()
 	zp := filepath.Join(dir, "pkg.zip")
 	writeZip(t, zp, map[string][]byte{
-		"pkg/workbuddyone.EXE": fakeExe(updateMinExeBytes + 8),
-	}, []string{"pkg/workbuddyone.EXE"})
+		"pkg/workbuddyone": fakeExe(updateMinExeBytes + 8),
+	}, []string{"pkg/workbuddyone"})
 
 	if _, err := extractExe(zp, dir); err != nil {
 		t.Fatalf("大小写不同也应认，却报错：%v", err)
 	}
 }
 
-// TestExtractExeFallsBackToSoleExe 包里只有一个 exe（用户自己重打包改了名）
+// TestExtractExeFallsBackToSoleFile 包里只有一个文件（用户自己重打包改了名）
 // 就用它——不该让更新彻底卡死。
-func TestExtractExeFallsBackToSoleExe(t *testing.T) {
+func TestExtractExeFallsBackToSoleFile(t *testing.T) {
 	dir := t.TempDir()
 	zp := filepath.Join(dir, "pkg.zip")
 	writeZip(t, zp, map[string][]byte{
-		"pkg/我的管家.exe": fakeExe(updateMinExeBytes + 4),
-	}, []string{"pkg/我的管家.exe"})
+		"pkg/我的管家": fakeExe(updateMinExeBytes + 4),
+	}, []string{"pkg/我的管家"})
 
 	if _, err := extractExe(zp, dir); err != nil {
-		t.Fatalf("只有一个 exe 时应兜底采用，却报错：%v", err)
+		t.Fatalf("只有一个文件时应兜底采用，却报错：%v", err)
 	}
 }
 
-// TestExtractExeMultipleExeRefuses 多个 exe 且没有正式名：不能瞎猜。
-func TestExtractExeMultipleExeRefuses(t *testing.T) {
+// TestExtractExeMultipleFilesRefuses 多个文件且没有正式名：不能瞎猜。
+func TestExtractExeMultipleFilesRefuses(t *testing.T) {
 	dir := t.TempDir()
 	zp := filepath.Join(dir, "pkg.zip")
 	writeZip(t, zp, map[string][]byte{
-		"a.exe": fakeExe(updateMinExeBytes + 1),
-		"b.exe": fakeExe(updateMinExeBytes + 2),
-	}, []string{"a.exe", "b.exe"})
+		"a.bin": fakeExe(updateMinExeBytes + 1),
+		"b.bin": fakeExe(updateMinExeBytes + 2),
+	}, []string{"a.bin", "b.bin"})
 
 	_, err := extractExe(zp, dir)
 	if err == nil {
-		t.Fatal("多个 exe 时应拒绝")
+		t.Fatal("多个文件时应拒绝")
 	}
-	if !strings.Contains(err.Error(), "多个 exe") {
-		t.Errorf("报错应说明有多个 exe，实际：%v", err)
+	if !strings.Contains(err.Error(), "多个文件") {
+		t.Errorf("报错应说明有多个文件，实际：%v", err)
 	}
 }
 
@@ -146,15 +164,39 @@ func TestExtractExeMissingListsContents(t *testing.T) {
 	dir := t.TempDir()
 	zp := filepath.Join(dir, "pkg.zip")
 	writeZip(t, zp, map[string][]byte{
-		"pkg/使用说明.txt": []byte("x"),
-	}, []string{"pkg/使用说明.txt"})
+		"pkg/使用说明.txt":   []byte("x"),
+		"pkg/readme.txt": []byte("y"),
+	}, []string{"pkg/使用说明.txt", "pkg/readme.txt"})
 
 	_, err := extractExe(zp, dir)
 	if err == nil {
-		t.Fatal("没有 exe 时应报错")
+		t.Fatal("没有程序时应报错")
 	}
 	if !strings.Contains(err.Error(), "使用说明.txt") {
 		t.Errorf("报错应列出包内条目，实际：%v", err)
+	}
+}
+
+// TestCheckMachORejectsPE 下载到 Windows exe（或错误页）必须被拒。
+func TestCheckMachORejectsPE(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "pe.bin")
+	pe := bytes.Repeat([]byte{0x90}, 64)
+	pe[0], pe[1] = 'M', 'Z'
+	if err := os.WriteFile(p, pe, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkMachOFile(p); err == nil {
+		t.Fatal("PE 文件头不应通过 Mach-O 校验")
+	}
+	// fat/universal 头（CA FE BA BE）必须接受。
+	fat := append([]byte{0xca, 0xfe, 0xba, 0xbe}, bytes.Repeat([]byte{0}, 60)...)
+	fp := filepath.Join(dir, "fat.bin")
+	if err := os.WriteFile(fp, fat, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkMachOFile(fp); err != nil {
+		t.Fatalf("universal 头应通过校验：%v", err)
 	}
 }
 

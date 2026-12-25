@@ -1,5 +1,20 @@
 # 更新日志
 
+## macOS 移植版（v1.0.18-macos，2026-12-25）
+
+基于 Windows 原版 v1.0.18 全量移植，功能不变，平台相关实现替换为 macOS 写法：
+
+- **窗口与进程**：Win32 枚举 / Job Object → 独立进程组（`Setpgid`）+ `pgrep -g` 计数 + `kill(-pgid)`；`NSRunningApplication` 激活窗口；`osascript` 弹窗。
+- **客户端控制**：`tasklist` / `taskkill` / `MoveFileExW` → `pgrep` / `pkill`（先 TERM 后 KILL）/ `open -na WorkBuddy.app` / `os.Rename`。
+- **登录态目录**：`%LOCALAPPDATA%\CodeBuddyExtension\Data\Public\auth` → `~/.workbuddy/auth`（WorkBuddy 5.13.1+ 新位置，本机 5.13 已核对）；自动回退旧目录 `~/Library/Application Support/CodeBuddyExtension/Data/Public/auth`，两处并存时按 `.info` 最近写入时间选活动目录。
+- **对话同步**：`winsqlite3.dll` → 系统 `/usr/bin/sqlite3` CLI，无 cgo；`BEGIN IMMEDIATE` 脚本一次执行，失败回滚 / 降级只归会话；实测本机 5.13 数据库 schema（`sessions` + `spaces`）一致。
+- **自动更新**：资产 `-macos.zip`，Mach-O 文件头校验，补齐可执行位；新 tag 没有 Mac 包时不再误报可更新。
+- **数据目录**：`.app` 运行时用 `~/Library/Application Support/WorkBuddyOne`（`WBONE_HOME` 可覆盖），App 包保持只读。
+- **打包**：`scripts/build-macos.sh` 产出 universal 二进制、ad-hoc 签名的 `WorkBuddyOne.app`、自动更新 zip、app zip、dmg、pkg 安装器和 checksums。
+- **退出/清理**：`shutdown` 用 `sync.Once` 防并发重入；等浏览器进程退出再删临时 profile，并清理属主已不存在的 `data/browser-<pid>` 残留。
+
+---
+
 覆盖 2026-10-21 至 2026-12-23，共 **v1.0.3 → v1.0.18** 十六个版本。
 其中 10-24 一天发了七个，全部由真实故障驱动——每个版本对应一个用户实际遇到的问题。
 

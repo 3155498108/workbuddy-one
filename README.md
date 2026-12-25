@@ -1,297 +1,232 @@
-# WorkBuddy 管家（WorkBuddyOne）
+# WorkBuddy 管家（macOS 版）
 
-> **本项目的底座是 [linguo2625469/workbuddy2api-panel](https://github.com/linguo2625469/workbuddy2api-panel)，那个才是基础。**
->
-> 账号池、模型转发、Web 管理面板、OAuth 登录、熔断冷却、签到保活、积分调度、会话粘性
-> —— 这些核心能力全部来自上面那个项目，我**没有重写其中任何一块**。
-> 它自身又是 [Sliverkiss/workbuddy2api](https://github.com/Sliverkiss/workbuddy2api) 的衍生版。
->
-> 我做的事情只有一件：**给 WorkBuddy 桌面客户端加了一个账号一键切换**，
-> 顺手把切换器和原来的 API 面板装进同一个进程、同一个窗口，省得开两个程序。
+> Windows 原版：[3155498108/workbuddy-one](https://github.com/3155498108/workbuddy-one)
+> 底座：[linguo2625469/workbuddy2api-panel](https://github.com/linguo2625469/workbuddy2api-panel)（更上游 [Sliverkiss/workbuddy2api](https://github.com/Sliverkiss/workbuddy2api)）
+
+这是 WorkBuddy 管家的 **macOS 移植版**：保留 Windows 原版的全部功能——WorkBuddy 桌面客户端账号一键切换、统一 Web 界面、对话同步、自动更新、API 网关面板——把平台相关实现全部换成了 macOS 写法。核心能力（账号池、模型转发、Web 管理面板、OAuth 登录、熔断冷却、签到保活、积分调度、会话粘性）仍来自上游，**没有重写**。
 
 ---
 
-## 下载
+## 下载与安装
 
-不想装 Go 自己编译的，直接拿现成的：
+不想自己编译的，用构建脚本产出的现成包（`dist/` 目录）：
 
-**[Releases](https://github.com/3155498108/workbuddy-one/releases)** → `WorkBuddyOne-v1.0.9-win64.zip`（约 4.1 MB）
+| 文件 | 用途 |
+| --- | --- |
+| `WorkBuddyOne-v1.0.18-macos.pkg` | **标准安装包**：双击 → 继续 → 自动装进「应用程序」 |
+| `WorkBuddyOne-v1.0.18-macos.dmg` | 打开后把 `WorkBuddyOne.app` 拖进「应用程序」 |
+| `WorkBuddyOne-v1.0.18-macos-app.zip` | 解压出 `WorkBuddyOne.app`，拖进「应用程序」 |
+| `WorkBuddyOne-v1.0.18-macos.zip` | 自动更新用的资产（里面是裸 Mach-O 通用二进制） |
 
-解压后双击 `WorkBuddyOne.exe` 就能用，**不需要装 Go、Node 或任何运行时**——界面是调用系统自带的
-Edge（或 Chrome）以 `--app` 模式显示，Windows 10/11 上本来就有。首次运行会在同目录自动生成
-配置和随机 API 密钥。
+首次运行：
 
-> exe 没有代码签名，首次运行 Windows 会弹「已保护你的电脑」，点「更多信息 → 仍要运行」即可。
+```bash
+# 如果从浏览器下载，去掉隔离属性（或用「右键 → 打开」）
+xattr -dr com.apple.quarantine /Applications/WorkBuddyOne.app
+open /Applications/WorkBuddyOne.app
+```
+
+> 程序是 **ad-hoc 签名**（没有 Apple 开发者证书），首次打开 macOS 会拦一下：在「系统设置 → 隐私与安全性」里点「仍要打开」，或右键 App → 打开。
+> 请先把 App 放进「应用程序」再运行：从 Downloads 或 zip 里直接打开会触发 App Translocation（只读随机路径），自动更新会替换不了程序本体。
+
+程序**不需要安装 Go、Node 或任何运行时**：
+
+- 界面是调用本机已有的 Chrome / Edge / Brave / Chromium，以 `--app` 模式打开独立窗口（优先 Chrome）；
+- 程序是 universal 二进制（arm64 + amd64），Intel 与 Apple Silicon 都能跑；
+- 数据读写只需要 macOS 自带的 `/usr/bin/sqlite3`。
+
+首次运行会在数据目录生成 `config.json`（含随机 `sk-` 密钥）、`profiles/`、`backup/`、`data/`。
+
+### 数据放在哪
+
+| 运行方式 | 数据目录 |
+| --- | --- |
+| `WorkBuddyOne.app`（正常安装） | `~/Library/Application Support/WorkBuddyOne/` |
+| 裸二进制直接跑 | 二进制所在目录 |
+| 设了 `WBONE_HOME` 环境变量 | 用它（开发/测试） |
+
+App 包（`Contents/`）保持只读、干净，配置和账号快照不会写进去。
 
 ---
 
 ## 界面
 
-![账号切换界面](docs/screenshots/accounts.png)
+左侧导航两页：账号切换 / API 面板。切到面板时侧栏收成 58px 图标条，把宽度让给原来的面板，面板顶部多一条工具栏，直接给出接口地址和密钥，一键复制。关窗口即整个程序退出。
 
-账号切换页：每张卡片是一个存下来的号，**直接显示它在 API 面板账号池里的积分**（两套数据按
-`uid` 关联），右边一颗按钮就换过去。底部是对话同步开关。
-（截图里的账号信息已做模糊处理。）
-
-切到「API 面板」时侧栏会收成图标条，把宽度让给原来的面板：
-
-```
-左侧导航：账号切换 / API 面板    右上角：当前登录身份
-底部状态栏：服务运行中 · 可用 2/2 · 端口 7863
-```
+底部状态栏：`服务运行中 · 可用 2/2 · 端口 7863`；右上角：当前登录身份。
 
 ---
 
 ## 它解决什么问题
 
-`workbuddy2api-panel` 管的是"服务端账号池"——把多个 CodeBuddy 账号变成 OpenAI 兼容 API，
-在里面选号是通过模型名前缀 `cn:` / `global:` 自动挑的。
+`workbuddy2api-panel` 管的是"服务端账号池"——把多个 CodeBuddy 账号变成 OpenAI 兼容 API，在里面选号是通过模型名前缀 `cn:` / `global:` 自动挑的。
 
-但日常还有另一件事：**在 WorkBuddy 桌面客户端里换号**。
-客户端换号必须退出登录、扫一次码、等一遍初始化，切四五个号就是十几分钟。
+但日常还有另一件事：**在 WorkBuddy 桌面客户端里换号**。客户端换号必须退出登录、扫一次码、等一遍初始化，切四五个号就是十几分钟。
 
-这个项目就是补上这一块的：把每个号登录后的凭据存成快照，之后一键覆盖 + 重启客户端，
-几秒钟完成。**不用 API，也不影响 API 那套。**
+这个项目就是补上这一块的：把每个号登录后的凭据存成快照，之后一键覆盖 + 重启客户端，几秒钟完成。**不用 API，也不影响 API 那套。**
 
 ---
 
-## 相对上游改了什么
-
-| 位置 | 改动 |
-|---|---|
-| `cmd/wbone/` | **新增**。桌面版主体：账号切换、统一界面、单实例管理、窗口生命周期 |
-| `internal/gwapi/` | **新增**。把上游 `cmd/server` 的 `main()` 抽成可复用的 `Run(ctx, cfgPath, decorate)` |
-| `cmd/server/main.go` | 瘦成 10 行薄入口，独立跑网关的行为完全不变 |
-| `internal/panel/index.go` | CSP `frame-ancestors 'none'` → `'self'`，`X-Frame-Options: DENY` → `SAMEORIGIN`（面板要能被同源页面内嵌；外部站点仍然嵌不了） |
-| `internal/panel/app.js` | 支持从 URL `#key=` 读密钥，桌面版打开面板时免手填 |
-| `internal/panel/security_test.go` | 同步上面那条安全头的断言 |
-
-核心思路是**复用同一条 `http.Server`**，用 `decorate` 在外面套一层 `ServeMux`：
-
-```
-/                        → 统一界面（账号页 + 面板 iframe）
-/accounts/api/*          → 账号切换接口
-/v1/*  /panel/*  /healthz → 原样交给上游网关
-```
-
-所以只有一个端口（默认 `127.0.0.1:7863`），不需要第二个服务，也不需要跨源 iframe。
-
----
-
-## 五个功能
+## 五个功能（与 Windows 原版一致）
 
 ### 1. 账号切换（核心）
 
-客户端把登录态存在：
+macOS 客户端把登录态存在：
 
 ```
-%LOCALAPPDATA%\CodeBuddyExtension\Data\Public\auth\<product>.info
+~/.workbuddy/auth/<product>.info                                   # WorkBuddy 5.13.1+
+~/Library/Application Support/CodeBuddyExtension/Data/Public/auth/<product>.info  # 5.13 及更早
 ```
 
-其中 `account.uid / uin` 是明文，`accessToken / refreshToken / nickname` 是客户端自己的
-AES-GCM 信封（`$wbEncrypted`）。所以做法很简单：**整份文件搬运，不解密、不伪造**。
+5.13.1 起客户端把凭据迁到了 `~/.workbuddy/auth`（本机 5.13 已核对），旧目录会留一份过期副本。管家会自动挑 **`.info` 最近被写入的那一处**，两个版本都能用。
+
+其中 `account.uid / uin` 是明文，`accessToken / refreshToken / nickname` 是客户端自己的 AES-GCM 信封（`$wbEncrypted`）。所以做法和 Windows 版一样：**整份文件搬运，不解密、不伪造**。
 
 - 保存：把当前 `.info` 复制到 `profiles/<uid>/`
 - 切换：先备份当前登录态 → 覆盖目标账号的快照 → 重启客户端
 - 只处理国内版（`workbuddy-desktop`），国际版线路不碰
-- **快照会自动跟着客户端续期**（1.0.9 起）：客户端每次续期都会换一份新的
-  refresh token 并把旧的作废，而它只写活动的 `.info`。所以管家每 3 分钟
-  （切号后 8 秒、40 秒各补一次）把活动登录态同步进快照，保证快照里永远是最新那份。
+- **快照会自动跟着客户端续期**：每 3 分钟（切号后 8 秒、40 秒各补一次）把活动登录态同步进快照
 
-> 注意：面板 `auths/*.json` 里的明文 token **无法**用来伪造客户端登录态。
-> 只有真的在客户端里登录过的账号，才能被保存和切换。
+> 注意：面板 `auths/*.json` 里的明文 token **无法**用来伪造客户端登录态。只有真的在客户端里登录过的账号，才能被保存和切换。
 
 #### 登录态能保存多久
 
-`.info` 里有三个明文时间戳，寿命是能直接算出来的：
+`.info` 里有三个明文时间戳：
 
 | 字段 | 含义 |
-|---|---|
+| --- | --- |
 | `expiresAt` | access token 到期（实测约 28 天） |
-| `refreshExpiresAt` | refresh token 到期，**每成功续期一次就重置为「当时 + 30 天」** |
+| `refreshExpiresAt` | refresh token 到期，每成功续期一次重置为「当时 + 窗口」 |
 | `lastRefreshTime` | 上次续期的时刻 |
 
-规则很简单：**30 天内在客户端里打开过这个账号一次，它就一直是活的**；
-超过 30 天没动过，就必须重新登录。界面上每个账号会直接显示「登录态还剩 N 天」，
-剩 7 天变黄、过期变红，鼠标悬停能看到具体到期时刻和上次续期时间。
+**窗口内（实测 60 天）在客户端里打开过这个账号一次，它就一直是活的**；超过窗口没动过，就必须重新登录。界面上每个账号会直接显示「登录态还剩 N 天」，剩 7 天变黄、过期变红。
 
 两个容易踩的点：
 
-- **没过期也可能要重新登录**。客户端每次续期都会换一份新 refresh token，旧的随即
-  作废。如果快照里存的是已经被换掉的那份，切过去照样会被要求登录——这不是时间到了，
-  是 token 被替换了。1.0.9 起自动同步快照就是为了堵这个洞。
-- **别在客户端里手动切号**。手动切会直接覆盖 `.info`，被切走的那个账号的 token
-  就永久丢了（管家没机会保存）。换号请用本程序。
+- **没过期也可能要重新登录**。客户端每次续期都会换一份新 refresh token，旧的随即作废。如果快照里存的是已经被换掉的那份，切过去照样会被要求登录。自动同步快照就是为了堵这个洞。
+- **别在客户端里手动切号**。手动切会直接覆盖 `.info`，被切走的那个账号的 token 就永久丢了（管家没机会保存）。换号请用本程序。
 
 ### 2. 统一界面
 
-左侧导航两页：账号切换 / API 面板。切到面板时侧栏收成 58px 图标条，
-面板顶部多一条工具栏，直接给出接口地址和密钥，一键复制。关窗口即整个程序退出。
+`/` 是管家统一界面，`/accounts/api/*` 是账号接口，`/v1/*`、`/panel/*`、`/healthz` 原样交给网关，全部复用同一条 `http.Server`、同一个端口（默认 `127.0.0.1:7863`），没有跨源 iframe。
 
-**「窗口到底关了没有」怎么判**：窗口是用 Edge 的 `--app` 模式拉起来的，只看
-`cmd.Start()` 拿到的那个 pid 会误判——Edge 首次初始化一个全新 profile 时会把自己
-relaunch 一次（旧主进程退出、新进程接管窗口），那个 pid 必然变成「已退出」。早先
-就是在这里把还开着的窗口连整棵进程树一起杀掉，用户看到的是「第一次启动闪退，
-第二次才正常」（现场证据：失败那几次的 profile 目录留着
-`first_party_sets.db-journal` / `DIPS-wal`，且没有正常退出才写的 `Local State`，
-说明是被强杀的）。现在三条判据任一成立就认为窗口还在：
+界面窗口用 Chrome / Edge 的 `--app` 模式拉起，放在独立**进程组**里：
 
-1. 当初拉起的主进程还活着；
-2. 主进程没了，但 Job 里还有别的进程（Edge relaunch 出来的新主进程/渲染进程）；
-3. 页面 20 秒内发过心跳（`ui.html` 每 3 秒 `POST /accounts/api/ping`）。
-
-启动后还有 10 秒宽限期，判死前连查 3 次。关窗后再点图标，旧实例收到唤出请求
-发现窗口真没了会主动退出让位，新窗口约 2 秒出来，不用点第二次。
+- **判活三重判据**：主进程还活着 / 进程组里还有渲染等子进程 / 页面 20 秒内发过心跳，任一成立就认为窗口还在；启动后有 10 秒宽限期，判死前连查 3 次。
+- **收尸**：`kill(-pgid)` 整组结束，再按本次专属 `--user-data-dir` 兜底 `pkill`，不留孤儿窗口；窗口关闭 → 管家退出 → 临时 profile 删除。
+- **单实例**：再点一次 App，新进程发现端口上已有自己，POST `/accounts/api/focus` 把既有窗口叫到前台后退出；旧窗口刚关、实例还在心跳宽限期时，旧实例会立即让位，新窗口约 2 秒出来。
+- **异常退出清理**：`data/browser-<pid>` 目录名带属主 pid，属主已不在的残留目录下次启动直接清掉。
 
 ### 3. 对话同步（可选，默认关）
 
-WorkBuddy 的对话按账号隔离：`~/.workbuddy/workbuddy.db` 的 `sessions` 表带 `user_id`，
-侧栏按当前登录账号过滤，所以换号之后历史看着像"清空"了。
+WorkBuddy 的对话按账号隔离：`~/.workbuddy/workbuddy.db` 的 `sessions` 表带 `user_id`，侧栏按当前登录账号过滤，所以换号之后历史看着像"清空"了。
 
-打开开关后，每次切号会把全部**本地**会话的 `user_id` 归到新账号，历史就跟着走。
-这是"搬家"不是"复制"——历史只有一份，始终属于当前账号。`transport='cloud'` 的云端会话不动。
+打开开关后，每次切号会把全部**本地**会话（`sessions`）和空间（`spaces`，5.12+ 侧栏按空间分组）的 `user_id` 归到新账号，历史就跟着走。这是"搬家"不是"复制"——历史只有一份，始终属于当前账号。`transport='cloud'` 的云端会话不动。
 
 改动前会自动备份数据库到 `backup/workbuddy-db-<日期>.db`。
 
+macOS 版通过系统自带的 `/usr/bin/sqlite3` 访问数据库（无 cgo、无第三方驱动），归户在一个 `BEGIN IMMEDIATE … COMMIT` 脚本里一次执行，失败自动回滚 / 降级。
+
 ### 4. 自动更新
 
-侧栏底部一直显示当前版本。**全自动**：每天启动后静默查一次，查到新版本就直接
-下载、替换、自己重启——窗口关一次再出现，不用点任何按钮。
-**只换 exe，账号快照、配置、对话记录都不动**。
+侧栏底部一直显示当前版本。**全自动**：每天启动后静默查一次，查到新版本就直接下载、替换、自己重启。**只换程序本体**，账号快照、配置、对话记录都不动。
 
-几个刻意做成这样的地方：
+macOS 版适配：
 
-- **没有「要不要自动装」的开关**。1.0.6 之前有，默认还是关的；结果是大部分人
-  永远不勾，于是永远停在老版本上，而老版本的更新本身又是坏的——死循环。
-  现在固定全自动，只保留「点一下立即检查」的手动入口。
-- **查版本不走 API，而且并发问多个源**。匿名调用 `api.github.com` 是**按 IP
-  每小时 60 次**，很容易 403 `rate limit exceeded`（用户实际撞过）。默认路径改成读
-  `github.com/<repo>/releases/latest` 的 302 `Location` 拿 tag，再按固定命名
-  拼出下载地址——全程不碰 API，没有配额问题。代理把 302 拆成 200 时，
-  还会从页面正文里再找一次。**直连和几个加速源是并发问的**（串行试五个源要等
-  一分多钟），拿到多个结果时取版本号最大的那个——公共反代会缓存旧页面，
-  先到的未必最新。API 只在自定义 `update_feed` 或全部源失手时兜底。
-- **下载能自动换源，这是国内能用的关键**。GitHub 的资产走
-  `objects.githubusercontent.com`，国内常常「连接建立后一直不回」。
-  候选顺序是「上次成功的源 → 直连 → 加速源」，一个源 12 秒拿不到响应头或
-  一个字节都没下到就换下一个；换源时删掉残包重下（不同源的 `Range` 语义不一样，
-  拼起来 CRC 必然对不上）。成功后把那个源记进 `update_mirror`，以后直接用，
-  不用每次都在直连上白等一轮。
-- **下载按「有没有进展」判定失败，不设总时长**。`http.Client.Timeout` 计的是整个
-  请求（含读完 body），慢速下载会被它从中间掐断——v1.0.3~v1.0.5 更新失败报的
-  `context deadline exceeded ... while reading body` 全是这个。现在只有「连续 25 秒
-  一个新字节都没进来」才算卡死，断线还会带 `Range` 从断点续传（最多 3 次）。
-- **解包认文件名兼容反斜杠**。`path.Base` 只认 `/`，而部分 Windows 打包工具用 `\`
-  当分隔符，包完全正常却被判成「安装包里没有 WorkBuddyOne.exe」。现在两种分隔符
-  都认、大小写不敏感，包里只有一个 exe 时还会兜底采用。
-- **装的是 zip 不是裸 exe**。zip 每条记录都有 CRC，解压时能发现下载被截断或被
-  中间页顶掉；裸 exe 拿不到任何完整性信息。取出后还会校验 PE 文件头。
-- **换文件靠改名，不靠覆盖；备份名一定带唯一后缀**。Windows 上正在运行的 exe
-  允许改名、不允许覆盖，所以顺序是「旧的改名 → 新的改名到位」，任何一步失败都回滚，
-  你手上始终有一个能启动的 exe。备份名以前固定是 `.old`，踩过一个很隐蔽的坑：
-  上一次把「正在运行的 exe」改名成 `.old` 再删除之后，那个名字会停在
-  **delete-pending**（进程映像还被引用）——目录里看不见它，但它既不能被创建，
-  也不能当 `MOVEFILE_REPLACE_EXISTING` 的目标，于是下一次 rename 直接
-  `Access is denied`。现在用 `<exe>.old-<pid>-<序号>`，启动时通配清掉旧备份。
-- **替换失败绝不关窗口**。以前是「先关窗口再换文件」，换文件一失败就成了
-  「窗口没了、进程被窗口退出回调带走、新版本根本没起来」——用户看到的就是
-  「更新完就再也不启动了」。现在只有新进程真的拉起来了才关窗口；失败时原样
-  留着窗口，界面上直接显示原因（侧栏那一行变红，鼠标悬停看全文，`data/app.log`
-  里也有）。
-- **新进程会等端口**。旧进程退出的最后几百毫秒里端口还占着，新版本如果直接起
-  会因「端口被占用」自杀——那才是真的「更新完打不开了」。接棒启动时会先等端口释放。
+- 资产命名 `WorkBuddyOne-vX.Y.Z-macos.zip`，zip 里是裸 Mach-O 可执行文件（或 `.app/Contents/MacOS/WorkBuddyOne`）；取出后校验 Mach-O 文件头（含 universal fat 头）并补上可执行位。
+- 查版本仍走「302 Location + 并发加速源，取最大版本号」零 API 配额路径；如果新 tag 来自上游但**还没有发布 Mac 安装包**（HEAD 资产地址 404 / 资产列表里没有 `-macos.zip`），只把状态标成「无更新」，不会误报可更新。
+- 替换顺序不变：旧的改名成 `WorkBuddyOne.old-<pid>-<序号>` → 新的改名到位 → 拉起新进程（带 `WBONE_UPDATE_HANDOFF=1` 等端口释放）→ 成功后才关旧窗口；任何一步失败回滚并保留窗口与报错。
+- 自建源仍用 `WBONE_UPDATE_FEED` / `data/prefs.json` 的 `update_feed`；加速源、镜像记忆、断点续传、停滞检测与 Windows 版一致。
 
-更新源默认是 GitHub Release 的 `latest`。加速源列表在 `cmd/wbone/update.go` 的
-`updateMirrors` 里（按实测速度排序：gh-proxy.com → ghfast.top → ghproxy.net），
-自建源可以用环境变量 `WBONE_UPDATE_MIRROR` 或 `data/prefs.json` 的 `update_mirror`
-指定，它会被排到第一位。换整个更新源（比如自己的 OSS）仍然设 `WBONE_UPDATE_FEED`
-或 `update_feed`（格式同 GitHub `releases/latest` 的响应）。撞上 API 限流时可加
-`update_token`（GitHub token）提高额度——默认路径用不到它。
+> 默认 `updateRepo` 指向上游仓库（目前只发 Windows 包，所以日常会表现为「无更新」）。你把自己的 Mac 包发到自己的 Release 后，把 `cmd/wbone/update.go` 里的 `updateRepo` 改成你的仓库，或配置 `update_feed` 即可。
 
 ### 5. 任务中心：新任务自动跟上
 
-面板「任务中心」的待办是**白名单**制：每个任务码都要在 `internal/panel/autotask.go`
-的 `autoActions` 表里登记「怎么自动完成」，没登记的码既不进待办、界面上也不显示——
-所以上游一上新活动任务，看起来就像「识别不出来」。
+与上游一致：`expert_use_*` 系列按任务 `jump_url` 里的权威专家 id 自动召唤，新上架的活动专家任务零改动生效。
 
-现在补了一条通用规则：`expert_use_*` 这一族（召唤指定专家并完成一次对话）不再逐个登记。
-任务的 `jump_url` 里本来就带着权威专家 id：
+---
 
-```
-…?deeplink=workbuddy%3A%2F%2Fexperts%3FexpertId%3Dex_GDl31WahyIH0
-```
+## macOS 版相对 Windows 版改了什么
 
-解出来直接用来召唤，标题里的「」提供展示名。**必须用这个 id**：同名专家在市场里可能
-有多条（「中国电商运营专家」按关键字搜到的第一条是另一个 `ex_`），按名字猜会召唤错人、
-事件不计分。新上架的活动专家任务因此可以零改动生效。
+| 位置 | Windows 原版 | macOS 版 |
+| --- | --- | --- |
+| `cmd/wbone/main.go` | Win32 API 枚举窗口 / 进程树、`MessageBoxW` | 进程组判活 + JXA `NSRunningApplication` 激活窗口 + `osascript` 弹窗 |
+| `cmd/wbone/job.go` | Job Object `KILL_ON_JOB_CLOSE` | `Setpgid` 独立进程组 + `pgrep -g` 计数 + `kill(-pgid)` / 专属 profile `pkill` |
+| `cmd/wbone/accounts.go` | `%LOCALAPPDATA%\CodeBuddyExtension\...`、`tasklist`/`taskkill`、`MoveFileExW` | `~/.workbuddy/auth/`（5.13.1+，自动回退旧目录 `~/Library/Application Support/CodeBuddyExtension/...`）、`pgrep`/`pkill`、`open -na WorkBuddy.app`、`os.Rename` |
+| `cmd/wbone/convsync.go` + `sqlite_darwin.go` | `winsqlite3.dll` 系统调用 | `/usr/bin/sqlite3` CLI（`BEGIN IMMEDIATE` 脚本一次执行，无 cgo） |
+| `cmd/wbone/update.go` | `Win64.zip` / PE 头 / 覆盖正在运行的 exe | `-macos.zip` / Mach-O 头 / 替换正在运行的 Mach-O + 可执行位 |
+| 数据目录 | exe 同目录 | `.app` 运行时 `~/Library/Application Support/WorkBuddyOne`（`WBONE_HOME` 可覆盖） |
+| 打包 | `rsrc.syso`（图标+manifest+版本）、`WorkBuddyOne.exe` | `WorkBuddyOne.app`（Info.plist + `AppIcon.icns` + ad-hoc 签名）+ universal 二进制 + zip/dmg |
 
-不做的两条仍然不做：`wb_wechat_oa_subscribe_task`（要真实关注公众号满 24 小时）、
-`Expert_Philanthropy`（要真实捐款）——即使带专家 id 也不会被捡起来。
-
-另外，`MarketExpertSearch()` 用的是市场的 `keyword` 参数（对应客户端搜索框）。
-别用 `MarketExpertList()` 按名字找专家：它只取推荐序前 20 条，实测目标专家可能在第
-40 页（市场共 1000+ 位）。
+业务逻辑（账号筛选、权威线路、快照同步、登录态寿命、端口顺延、单实例、更新源切换、任务中心）全部保持原样，原有单测全部保留并通过（仅按 macOS 语义更新了夹具）。
 
 ---
 
 ## 构建
 
-需要 Go 1.22+（只用 Windows 平台能力，无 CGO）：
+需要 Go 1.22+（开发时用 1.26），在 macOS 上执行：
 
 ```bash
-# 桌面版（单文件，约 10MB）
-go build -trimpath -ldflags "-H=windowsgui -s -w" -o WorkBuddyOne.exe ./cmd/wbone
-
-# 上游独立的网关（如果你只想要 API）
-go build -trimpath -o wb2api.exe ./cmd/server
+chmod +x scripts/build-macos.sh
+./scripts/build-macos.sh
 ```
 
-`cmd/wbone/rsrc.syso` 是编译期资源（**图标 + manifest + 版本信息**），别删。
-它由 [go-winres](https://github.com/tc-hib/go-winres) 生成，改版本号时照抄这份命令：
+脚本会：
+
+1. `CGO_ENABLED=0` 交叉编译 `darwin/arm64` 与 `darwin/amd64` 两份二进制，再 `lipo` 合成 universal；
+2. 断言二进制里含源码版本号 `appVersion`；
+3. 组装 `dist/WorkBuddyOne.app`（`packaging/macos/Info.plist` 注入版本、`AppIcon.icns` 由原 `app.ico` 转出）；
+4. `codesign --force --deep --sign -` 做 ad-hoc 签名并校验；
+5. 产出 `dist/WorkBuddyOne-v<ver>-macos.zip`（自动更新资产）、`-macos-app.zip`、`-macos.dmg`、`-macos.pkg`（标准安装器）和 `checksums.txt`。
+
+手动编译只需要一条：
 
 ```bash
-go install github.com/tc-hib/go-winres@latest
-cd cmd/wbone
-go-winres simply --arch amd64 --out wbone --manifest gui \
-  --icon app.ico \
-  --product-name "WorkBuddy 管家" \
-  --file-description "WorkBuddy 客户端账号切换 + API 面板" \
-  --file-version 1.0.9 --product-version 1.0.9 \
-  --original-filename WorkBuddyOne.exe \
-  --copyright "MIT License"
-mv wbone_windows_amd64.syso rsrc.syso
+go build -trimpath -ldflags "-s -w" -o WorkBuddyOne ./cmd/wbone
 ```
 
-两点注意：`--out X --no-suffix` 输出的是**没有扩展名的文件 `X`**（Go 不会把它当资源链接进去），
-所以要按上面的写法先生成带后缀的，再改名成 `rsrc.syso`；
-同一个目录里**只能有一个 `.syso`**，否则资源重复会导致链接失败。
-`app.manifest` 留作参考（Common-Controls / DPI / asInvoker 声明），实际生效的是 syso 里那份。
+测试：
+
+```bash
+go test ./cmd/wbone ./internal/...
+```
+
+> 已知：上游 `internal/server` 的 `TestModelsEndpoint` 在当前树上就是失败的（与本移植无关，未改动该包）。
+
+---
 
 ## 运行
 
-双击 `WorkBuddyOne.exe`，首次运行会在同目录生成 `config.json`（含随机 `sk-` 密钥）、
-`profiles/`、`data/`。界面窗口用系统自带 Edge 的 `--app` 模式打开，所以**不需要装任何运行时**，
-有 Edge 或 Chrome 即可。
+1. 登录 WorkBuddy 客户端 → 打开 `WorkBuddyOne.app` → 点「保存当前登录」
+2. 在客户端里换号登录 → 再点一次「保存当前登录」
+3. 之后在卡片上点「切换到此账号」，自动关客户端、换凭据、重新拉起
+4. 想用 API 就切到「API 面板」，地址和密钥在顶部工具栏
 
-常用操作：
+常用环境变量：
 
-1. 登录客户端 → 点「保存当前登录」→ 换号登录 → 再点一次
-2. 之后在卡片上点「切换到此账号」，自动关客户端、换凭据、重新拉起
-3. 想用 API 就切到「API 面板」，地址和密钥在顶部工具栏
+| 变量 | 作用 |
+| --- | --- |
+| `WBONE_HOME` | 覆盖数据目录（测试 / 多开） |
+| `WBONE_UPDATE_FEED` / `WBONE_UPDATE_MIRROR` / `WBONE_UPDATE_TOKEN` | 自定义更新源 / 加速前缀 / GitHub token |
+| `WBONE_SQLITE3` | 覆盖 sqlite3 可执行文件路径 |
+| `WBONE_AUTH_DIR` | 覆盖客户端登录态目录（默认自动探测新旧两处） |
+| `WBONE_UPDATE_HANDOFF` | 更新接棒内部使用，不用手动设 |
+
+---
 
 ## 安全
 
-- `profiles/` 里是**可直接登录你账号的凭据文件**（虽然是加密信封，但覆盖回去就能用）。
-  不要提交、不要分享、不要传到网盘。`.gitignore` 已排除 `profiles/`、`auths/`、`config.json`。
+- `profiles/` 里是**可直接登录你账号的凭据文件**（虽然是加密信封，但覆盖回去就能用）。不要提交、不要分享、不要传到网盘。`.gitignore` 已排除 `profiles/`、`auths/`、`config.json`、`dist/`。
 - 程序默认只监听 `127.0.0.1`，不要改成 `0.0.0.0` 暴露到局域网。
-- 对话同步会改写 `workbuddy.db` 的 `user_id` 字段，属于非官方用法，出问题用
-  `backup/workbuddy-db-*.db` 还原。介意就别开。
+- 对话同步会改写 `workbuddy.db` 的 `user_id` 字段，属于非官方用法，出问题用 `backup/workbuddy-db-*.db` 还原。介意就别开。
+- App 是 ad-hoc 签名、未公证；只从你自己信任的来源获取安装包。
 
 ## 致谢与许可
 
-- 底座：[linguo2625469/workbuddy2api-panel](https://github.com/linguo2625469/workbuddy2api-panel) —— 本项目的全部核心能力都来自这里
+- Windows 版：[3155498108/workbuddy-one](https://github.com/3155498108/workbuddy-one)
+- 底座：[linguo2625469/workbuddy2api-panel](https://github.com/linguo2625469/workbuddy2api-panel)
 - 更上游：[Sliverkiss/workbuddy2api](https://github.com/Sliverkiss/workbuddy2api)
-- 上游文档完整保留在 [`README.upstream.md`](README.upstream.md)，本项目只在其前面补充了上述改动说明
-- 沿用上游的 MIT License，见 [LICENSE](LICENSE)
+- 上游文档完整保留在 [`README.upstream.md`](./README.upstream.md)
+- 沿用上游的 MIT License，见 [LICENSE](./LICENSE)
 
 本项目与腾讯、WorkBuddy / CodeBuddy 官方无任何关联，纯本地工具，自用为主。

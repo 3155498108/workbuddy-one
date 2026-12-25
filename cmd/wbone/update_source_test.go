@@ -202,7 +202,7 @@ func TestDownloadAnySourceAllFail(t *testing.T) {
 // 固定 ".old" 会在「上一次留下的 .old 处于 delete-pending」时让 rename
 // 直接 Access is denied——用户点更新后窗口关了、程序再也起不来。
 func TestBackupPathNeverCollides(t *testing.T) {
-	target := `C:\app\WorkBuddyOne.exe`
+	target := "/Applications/WorkBuddyOne.app/Contents/MacOS/WorkBuddyOne"
 	seen := map[string]bool{}
 	for i := 0; i < 100; i++ {
 		p := backupPath(target)
