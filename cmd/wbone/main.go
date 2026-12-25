@@ -522,6 +522,13 @@ func main() {
 	ensureDir(profilesDir())
 	ensureDir(backupDir())
 	ensureDir(filepath.Join(baseDir(), "data"))
+	// GUI 从 Finder / LaunchServices 启动时工作目录是 "/"（只读文件系统），
+	// 而网关默认配置里的 ./auths、./data/state.json、data/usage.json 等都是相对
+	// 路径——面板「添加账号」会报 `mkdir ./auths: read-only file system`。
+	// 对齐 Windows 版「exe 同目录即工作目录」的语义：切到数据目录再启动。
+	if err := os.Chdir(baseDir()); err != nil {
+		logf("切换工作目录到 %s 失败：%v", baseDir(), err)
+	}
 	cleanStaleBrowserProfiles()
 	migrateFlat()
 

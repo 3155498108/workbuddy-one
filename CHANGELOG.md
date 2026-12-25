@@ -12,6 +12,7 @@
 - **数据目录**：`.app` 运行时用 `~/Library/Application Support/WorkBuddyOne`（`WBONE_HOME` 可覆盖），App 包保持只读。
 - **打包**：`scripts/build-macos.sh` 产出 universal 二进制、ad-hoc 签名的 `WorkBuddyOne.app`、自动更新 zip、app zip、dmg、pkg 安装器和 checksums。
 - **退出/清理**：`shutdown` 用 `sync.Once` 防并发重入；等浏览器进程退出再删临时 profile，并清理属主已不存在的 `data/browser-<pid>` 残留。
+- **修复 Finder 启动后工作目录为 `/`**：网关默认配置里的 `./auths`、`./data/...` 都是相对路径，从 .app 启动时面板「添加账号」会报 `mkdir auths: read-only file system`；启动时先 `chdir` 到数据目录，与 Windows 版「exe 同目录即工作目录」一致。
 
 ---
 
