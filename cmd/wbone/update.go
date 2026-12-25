@@ -1,4 +1,6 @@
-// update.go 软件自我更新：查 Release → 下载 zip → 换掉自己的 exe → 拉起新版本。
+// update.go 软件自我更新（macOS 版）：查 Release → 下载 -macos.zip → 换掉自己的
+// Mach-O 可执行文件 → 拉起新版本。资产里没有 -macos.zip 时只提示「还没发布 Mac 包」。
+// 下面注释里的历史教训来自 Windows 原版，逻辑与取舍保持一致。
 //
 // 设计上的几条取舍：
 //
@@ -35,11 +37,13 @@ import (
 )
 
 const (
-	// updateRepo 更新源仓库；资产名固定为 WorkBuddyOne-vX.Y.Z-win64.zip。
+	// updateRepo 更新源仓库；macOS 资产名固定为 WorkBuddyOne-vX.Y.Z-macos.zip
+	// （zip 里是裸 Mach-O 二进制 WorkBuddyOne，或 .app 包内的同名可执行文件）。
+	// 想从自己的仓库发 Mac 版：改这里，或用 prefs 的 update_feed / WBONE_UPDATE_FEED。
 	updateRepo        = "3155498108/workbuddy-one"
 	updateAssetPrefix = "WorkBuddyOne-v"
-	updateAssetSuffix = "-win64.zip"
-	updateExeName     = "WorkBuddyOne.exe"
+	updateAssetSuffix = "-macos.zip"
+	updateExeName     = "WorkBuddyOne"
 
 	updateMaxZipBytes = 120 << 20 // 安装包上限，防止更新源返回异常大的东西
 	updateMinExeBytes = 1 << 20   // 小于 1 MiB 一定不是本程序
@@ -413,7 +417,7 @@ func fetchReleaseAPI(feed string) (*ghRelease, error) {
 	return &r, nil
 }
 
-// pickAsset 在资产里挑 Windows 包。不按「第一个」挑——源码包、校验文件都在
+// pickAsset 在资产里挑 macOS 包。不按「第一个」挑——源码包、Windows 包、校验文件都在
 // 同一个列表里，按名字和版本号挑才不会下错东西。
 func pickAsset(r *ghRelease) (name, url string, size int64) {
 	bestVer := ""
@@ -468,6 +472,20 @@ func checkUpdate(force bool) updateState {
 	updState.Notes = truncateRunes(strings.TrimSpace(rel.Body), 600)
 	updState.Asset, updAssetURL, updState.AssetSize = pickAsset(rel)
 
+	// 更新源里 tag 比当前新，但可能还没发 Mac 安装包（比如上游只发了 Windows 包）。
+	// 302 路径（releaseForTag）是按命名规则拼出来的资产地址，需要 HEAD 一下确认
+	// 真的存在；API 路径的资产列表里没有 -macos.zip 时上面已经得到空 Asset。
+	if updState.HasUpdate && updState.Asset != "" && rel.Assets[0].Size == 0 {
+		if !assetReachable(updAssetURL) {
+			updState.HasUpdate = false
+			updState.Notes = "发现新版本 v" + latest + "，但还没有发布 Mac 安装包"
+		}
+	}
+	if updState.HasUpdate && updState.Asset == "" {
+		updState.HasUpdate = false
+		updState.Notes = "发现新版本 v" + latest + "，但还没有发布 Mac 安装包"
+	}
+
 	// 只有「确实没有新版本」才记检查时间。
 	// 查到新版本却没装成（下载失败、进程被杀）时不记——否则要空等 24 小时
 	// 才会重试，用户就永远卡在这个版本上了。
@@ -477,6 +495,31 @@ func checkUpdate(force bool) updateState {
 		writePrefs(p)
 	}
 	return updState
+}
+
+// assetReachable 轻量确认一个资产地址真的存在：只取头 1 字节，不下载整包。
+// 404/410 明确不存在 → false；网络错误/超时不确定 → true（宁可让安装阶段再报，
+// 也别因为一时断网把更新藏起来）。
+func assetReachable(url string) bool {
+	req, err := http.NewRequest(http.MethodGet, url, nil)
+	if err != nil {
+		return true
+	}
+	req.Header.Set("User-Agent", "WorkBuddyOne/"+appVersion)
+	req.Header.Set("Range", "bytes=0-0")
+	c := &http.Client{Timeout: 10 * time.Second}
+	resp, err := c.Do(req)
+	if err != nil {
+		return true
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64))
+	switch resp.StatusCode {
+	case http.StatusNotFound, http.StatusGone:
+		return false
+	default:
+		return true
+	}
 }
 
 func currentUpdateState() updateState {
@@ -599,7 +642,8 @@ func downloadAndStage() (string, error) {
 	updMu.Unlock()
 
 	if asset == "" || url == "" {
-		return "", fmt.Errorf("更新源里没有 Windows 安装包，请稍后重试或到 Release 页手动下载")
+		return "", fmt.Errorf("更新源里没有 Mac 安装包（%s*%s），请稍后重试或到 Release 页手动下载",
+			updateAssetPrefix, updateAssetSuffix)
 	}
 	dir := updateDir()
 	ensureDir(dir)
@@ -890,16 +934,24 @@ func (g *stallGuard) Read(p []byte) (int, error) {
 
 // zipBase 取 zip 条目里的文件名。
 //
-// 必须先把反斜杠换成斜杠：Windows 上不少打包工具（旧版 PowerShell 的
-// Compress-Archive 是典型）用 `\` 当路径分隔符，而 path.Base 只认 `/`，
-// 于是 "dir\WorkBuddyOne.exe" 会被当成一个「名字里带反斜杠的文件」，
-// 和 WorkBuddyOne.exe 永远匹配不上——现象就是包明明是好的，却报
-// 「安装包里没有 WorkBuddyOne.exe」。
+// 先把反斜杠换成斜杠：macOS 上解 Windows 打包工具产出的 zip（或跨平台打包）
+// 仍可能带 `\`，而 path.Base 只认 `/`。同时兼容 .app 包内路径
+// （WorkBuddyOne.app/Contents/MacOS/WorkBuddyOne → WorkBuddyOne）。
 func zipBase(name string) string {
 	return path.Base(strings.ReplaceAll(name, `\`, "/"))
 }
 
-// extractExe 从 zip 里取出 WorkBuddyOne.exe。zip 每条记录都有 CRC，
+// usableZipEntry 过滤掉 macOS 打 zip 时常见的 __MACOSX 资源叉与 .DS_Store。
+func usableZipEntry(name string) bool {
+	clean := strings.ReplaceAll(name, `\`, "/")
+	if strings.HasPrefix(clean, "__MACOSX/") || strings.Contains(clean, "/__MACOSX/") {
+		return false
+	}
+	base := path.Base(clean)
+	return base != ".DS_Store" && !strings.HasPrefix(base, "._")
+}
+
+// extractExe 从 zip 里取出 WorkBuddyOne（Mach-O）。zip 每条记录都有 CRC，
 // 解压过程天然完成完整性校验，所以拿出来的长度一定和打包时一致。
 func extractExe(zipPath, dir string) (string, error) {
 	zr, err := zip.OpenReader(zipPath)
@@ -908,11 +960,12 @@ func extractExe(zipPath, dir string) (string, error) {
 	}
 	defer zr.Close()
 
-	// 第一轮按名字找；顺带记下所有 .exe，供兜底用。
+	// 第一轮按名字找（.app 包里的 Contents/MacOS/WorkBuddyOne 也能按 basename 命中）；
+	// 顺带记下所有普通文件，供「包里只有一个文件」兜底。
 	var target *zip.File
-	var exes []*zip.File
+	var files []*zip.File
 	for _, f := range zr.File {
-		if f.FileInfo().IsDir() {
+		if f.FileInfo().IsDir() || !usableZipEntry(f.Name) {
 			continue
 		}
 		base := zipBase(f.Name)
@@ -920,23 +973,23 @@ func extractExe(zipPath, dir string) (string, error) {
 			target = f
 			break
 		}
-		if strings.EqualFold(path.Ext(base), ".exe") {
-			exes = append(exes, f)
-		}
+		files = append(files, f)
 	}
-	// 兜底：包里只有一个 exe 就用它。用户重新打包、顺手改了 exe 名的
-	// 情况不该让更新彻底卡死——PE 头校验还在后面把关。
-	if target == nil && len(exes) == 1 {
-		target = exes[0]
-		logf("安装包里没有 %s，但只有一个 exe（%s），按它处理", updateExeName, zipBase(target.Name))
+	// 兜底：包里只有一个文件就用它（用户重打包改了名）。Mach-O 头校验在后面把关。
+	if target == nil && len(files) == 1 {
+		target = files[0]
+		logf("安装包里没有 %s，但只有一个文件（%s），按它处理", updateExeName, zipBase(target.Name))
 	}
 	if target == nil {
-		if len(exes) > 1 {
-			names := make([]string, 0, len(exes))
-			for _, f := range exes {
+		if len(files) > 1 {
+			names := make([]string, 0, len(files))
+			for _, f := range files {
 				names = append(names, zipBase(f.Name))
 			}
-			return "", fatalDownload("安装包里有多个 exe（%s），不确定该用哪个", strings.Join(names, "、"))
+			if len(names) > 6 {
+				names = append(names[:6], "…")
+			}
+			return "", fatalDownload("安装包里有多个文件（%s），不确定该用哪个", strings.Join(names, "、"))
 		}
 		return "", fatalDownload("安装包里没有 %s（包内只有：%s）", updateExeName, zipListing(zr))
 	}
@@ -967,20 +1020,25 @@ func extractExe(zipPath, dir string) (string, error) {
 		_ = os.Remove(tmp)
 		return "", fmt.Errorf("安装包里的程序只有 %d 字节，不完整", n)
 	}
-	if err := checkPEFile(tmp); err != nil {
+	if err := checkMachOFile(tmp); err != nil {
 		_ = os.Remove(tmp)
 		return "", err
+	}
+	// os.Create 建出来是 0644：必须补上可执行位，否则换上去之后起不来。
+	if err := os.Chmod(tmp, 0o755); err != nil {
+		_ = os.Remove(tmp)
+		return "", fmt.Errorf("设置可执行权限失败：%w", err)
 	}
 	return tmp, nil
 }
 
 // zipListing 把包内条目压成一行人话，塞进报错里。
-// 以后再遇到「包里没找到 exe」，日志本身就能说明拿到的是什么。
+// 以后再遇到「包里没找到程序」，日志本身就能说明拿到的是什么。
 func zipListing(zr *zip.ReadCloser) string {
 	const max = 6
 	names := make([]string, 0, max)
 	for _, f := range zr.File {
-		if f.FileInfo().IsDir() {
+		if f.FileInfo().IsDir() || !usableZipEntry(f.Name) {
 			continue
 		}
 		if len(names) == max {
@@ -995,42 +1053,42 @@ func zipListing(zr *zip.ReadCloser) string {
 	return strings.Join(names, "、")
 }
 
-// checkPEFile 确认拿到的是一个 Windows 可执行文件，而不是错误页或残缺文件。
-func checkPEFile(p string) error {
+// checkMachOFile 确认拿到的是一个 macOS 可执行文件（Mach-O，单架构或 universal），
+// 而不是错误页、Windows exe 或残缺文件。
+func checkMachOFile(p string) error {
 	f, err := os.Open(p)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
-	var h [2]byte
+	var h [4]byte
 	if _, err := io.ReadFull(f, h[:]); err != nil {
 		return fmt.Errorf("文件头读取失败：%w", err)
 	}
-	if h[0] != 'M' || h[1] != 'Z' {
-		return fmt.Errorf("下载到的不是 Windows 程序（文件头 %q），可能被网络拦截了", string(h[:]))
+	// 32/64 位小端、大端、以及 universal（fat）二进制。
+	// 0xfeedface / 0xcefaedfe / 0xfeedfacf / 0xcffaedfe（单架构）
+	// 0xcafebabe / 0xbebafeca / 0xcafebabf / 0xbfbafeca（fat）
+	if h == [4]byte{0xfe, 0xed, 0xfa, 0xce} || h == [4]byte{0xce, 0xfa, 0xed, 0xfe} ||
+		h == [4]byte{0xfe, 0xed, 0xfa, 0xcf} || h == [4]byte{0xcf, 0xfa, 0xed, 0xfe} ||
+		h == [4]byte{0xca, 0xfe, 0xba, 0xbe} || h == [4]byte{0xbe, 0xba, 0xfe, 0xca} ||
+		h == [4]byte{0xca, 0xfe, 0xba, 0xbf} || h == [4]byte{0xbf, 0xba, 0xfe, 0xca} {
+		return nil
 	}
-	return nil
+	return fmt.Errorf("下载到的不是 macOS 程序（文件头 %x），可能被网络拦截了", h[:])
 }
 
-// applyStaged 把暂存的新 exe 换成正式程序。
+// applyStaged 把暂存的新程序换成正式程序。
 //
-// 关键的 Windows 语义：正在运行的 exe 可以被改名，不能被覆盖。于是先把旧的
-// 挪成 .old，再把新的挪到位。中途任何一步失败都回滚，绝不让用户处于
-// 「exe 不见了」的状态。
+// macOS 的语义：正在运行的可执行文件可以被改名、被删除（内核按 inode 保持旧进程运行），
+// 新文件直接 rename 到位；所以沿用「旧的挪成备份 → 新的挪到位 → 拉起新的 → 失败回滚」。
+// 目标既可能是 .app 包里的 Contents/MacOS/WorkBuddyOne，也可能是裸二进制。
+// 备份名带 pid+序号保持唯一（同 Windows 版：固定名 .old 会撞上未释放的旧名）。
 func applyStaged(newExe string) error {
 	target := selfExePath()
-	// 备份名必须唯一，不能固定用 ".old"。
-	//
-	// 固定名撞过一个很隐蔽的状态：上一次更新把「正在运行的 exe」改名成 .old
-	// 并删除之后，这个名字处于 delete-pending（进程映像还被引用着）——目录里
-	// 看不见它，但它既不能被创建，也不能作为 MOVEFILE_REPLACE_EXISTING 的目标。
-	// 于是这次的 os.Rename 直接返回 Access is denied，更新原地失败。
-	// 用户看到的就是「点更新 → 窗口没了 → 程序再也没起来」。
-	// 实测日志：11:24:04「无法移动当前程序：rename ... Access is denied」。
 	old := backupPath(target)
 
 	if err := os.Rename(target, old); err != nil {
-		return fmt.Errorf("无法移动当前程序（目录只读，或被杀毒软件锁住）：%w", err)
+		return fmt.Errorf("无法移动当前程序（目录只读，或没有写权限）：%w", err)
 	}
 	if err := os.Rename(newExe, target); err != nil {
 		_ = os.Rename(old, target)

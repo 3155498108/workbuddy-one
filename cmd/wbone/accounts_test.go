@@ -10,12 +10,12 @@ import (
 	"time"
 )
 
-// setupAuthDirs 把 LOCALAPPDATA 和程序目录都指到临时目录，
-// 让 authDir()/profilesDir() 落进沙箱。
+// setupAuthDirs 把 HOME 和程序目录都指到临时目录（macOS 版 authDir 在
+// ~/Library/Application Support/... 下），让 authDir()/profilesDir() 落进沙箱。
 func setupAuthDirs(t *testing.T) (authD, baseD string) {
 	t.Helper()
 	root := t.TempDir()
-	t.Setenv("LOCALAPPDATA", root)
+	t.Setenv("HOME", root)
 	old := exeDir
 	exeDir = root
 	t.Cleanup(func() { exeDir = old })
@@ -48,6 +48,44 @@ func writeInfo(t *testing.T, path, uid string, refreshIn, lastIn time.Duration) 
 	}
 	if err := os.WriteFile(path, b, 0o644); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// TestAuthDirPicksActiveLocation 5.13.1 起凭据迁到 ~/.workbuddy/auth，旧目录
+// （CodeBuddyExtension）会留下过期副本。必须按 .info 的最近写入时间挑正在用的那处。
+func TestAuthDirPicksActiveLocation(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("HOME", root)
+	t.Setenv("WBONE_AUTH_DIR", "")
+	cur := filepath.Join(root, ".workbuddy", "auth")
+	legacy := filepath.Join(root, "Library", "Application Support", "CodeBuddyExtension", "Data", "Public", "auth")
+	for _, d := range []string{cur, legacy} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 只有旧目录有 .info → 用旧目录（5.13 及更早的客户端）。
+	oldInfo := filepath.Join(legacy, "workbuddy-desktop.info")
+	writeInfo(t, oldInfo, "uid-old-0001", 30*24*time.Hour, 0)
+	back := time.Now().Add(-2 * time.Hour)
+	_ = os.Chtimes(oldInfo, back, back)
+	if got := authDir(); got != legacy {
+		t.Fatalf("只有旧目录有 .info 时应选旧目录，得到 %s", got)
+	}
+
+	// 新目录有了更新的 .info → 用新目录（5.13.1+）。
+	newInfo := filepath.Join(cur, "workbuddy-desktop.info")
+	writeInfo(t, newInfo, "uid-new-0001", 30*24*time.Hour, 0)
+	if got := authDir(); got != cur {
+		t.Fatalf("新目录 .info 更新时应选新目录，得到 %s", got)
+	}
+
+	// 旧目录又被写了（更新）→ 回到旧目录，不能盯着过期副本。
+	future := time.Now().Add(time.Minute)
+	_ = os.Chtimes(oldInfo, future, future)
+	if got := authDir(); got != legacy {
+		t.Fatalf("旧目录 .info 更新后应选旧目录，得到 %s", got)
 	}
 }
 

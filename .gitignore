@@ -56,3 +56,10 @@ server.exe
 
 # 本地构建输出（含 exe 与调试截图，不进版本库）
 /dist/
+
+# macOS 本地构建输出
+/build/
+/wbone
+/WorkBuddyOne
+*.dmg
+!CHANGELOG.md

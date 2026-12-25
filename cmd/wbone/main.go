@@ -1,10 +1,16 @@
-// main.go WorkBuddy 管家 —— 一个进程装下两件事：
+// main.go WorkBuddy 管家（macOS 版）—— 一个进程装下两件事：
 //
 //  1. 账号切换：替换客户端登录态 + 重启 WorkBuddy（原 WbSwitch）
 //  2. API 面板：workbuddy2api 网关与它的管理面板（internal/gwapi）
 //
 // 关键点：两者跑在同一个 http.Server、同一个端口上，所以面板不需要 iframe 跨源，
 // 也不会出现「两个程序、两个窗口、两个端口」的割裂感。
+//
+// macOS 版相对 Windows 版的移植点：
+//   - 界面窗口用系统里的 Chrome / Edge 以 --app 模式拉起，进程放进独立进程组；
+//   - 窗口存活用「主进程 + 进程组人数 + 页面心跳」三重判据（同 Windows 思路）；
+//   - 配置/快照放 ~/Library/Application Support/WorkBuddyOne（在 .app 里运行时）；
+//   - 客户端路径 / 登录态目录 / 进程控制 / SQLite 访问全部换成 macOS 写法。
 package main
 
 import (
@@ -19,13 +25,15 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
-	"unsafe"
 
 	_ "embed"
 
@@ -37,11 +45,23 @@ const (
 	appVersion = "1.0.18"
 )
 
-var browserCandidates = []string{
-	`C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe`,
-	`C:\Program Files\Microsoft\Edge\Application\msedge.exe`,
-	`C:\Program Files\Google\Chrome\Application\chrome.exe`,
-	`C:\Program Files (x86)\Google\Chrome\Application\chrome.exe`,
+// browserCandidates 是 macOS 上可用的 Chromium 系浏览器可执行文件。
+// 顺序：Chrome → Edge → Brave → Chromium（都是 --app 模式能用的）。
+func browserCandidates() []string {
+	home, _ := os.UserHomeDir()
+	out := []string{
+		"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+		"/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+		"/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+		"/Applications/Chromium.app/Contents/MacOS/Chromium",
+	}
+	if home != "" {
+		out = append(out,
+			filepath.Join(home, "Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+			filepath.Join(home, "Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"),
+		)
+	}
+	return out
 }
 
 //go:embed ui.html
@@ -51,6 +71,7 @@ var (
 	lastSeen       atomic.Int64
 	browser        *exec.Cmd
 	browserProfile string
+	browserAppName string // 当前窗口用哪个浏览器，用于「叫到前台」
 	apiKey         string // 注入页面，供面板 iframe 自动登录
 	appPort        string
 	listenNote     string // 换过端口时的说明，页面顶部会提示一行
@@ -59,13 +80,28 @@ var (
 	winBeatLogged  bool      // 「靠心跳救回来」只记一次日志，别每 3 秒刷一行
 )
 
+// mustExeDir 决定配置/快照/数据放哪：
+//   - 显式设了 WBONE_HOME：就用它（开发/测试用）；
+//   - 在 WorkBuddyOne.app 里运行：~/Library/Application Support/WorkBuddyOne
+//     （.app 包本身可能是只读的，也不该被用户数据污染）；
+//   - 裸二进制：跟 Windows 版一样放二进制旁边。
 func mustExeDir() string {
+	if v := strings.TrimSpace(os.Getenv("WBONE_HOME")); v != "" {
+		return v
+	}
 	exe, err := os.Executable()
 	if err != nil {
 		wd, _ := os.Getwd()
 		return wd
 	}
-	return filepath.Dir(exe)
+	dir := filepath.Dir(exe)
+	if filepath.Base(dir) == "MacOS" && filepath.Base(filepath.Dir(dir)) == "Contents" &&
+		strings.HasSuffix(filepath.Dir(filepath.Dir(dir)), ".app") {
+		if home, herr := os.UserHomeDir(); herr == nil && home != "" {
+			return filepath.Join(home, "Library", "Application Support", "WorkBuddyOne")
+		}
+	}
+	return dir
 }
 
 var exeDir = mustExeDir()
@@ -160,7 +196,7 @@ func baseURL() string { return "http://127.0.0.1:" + appPort + "/" }
 // localhost 的自检请求也会被丢给代理。代理通常拒绝或拖到超时，于是
 // ownInstance() 恒为 false → waitReady 撑满 20 秒 → 打印「网关启动超时」自己
 // 退出，而服务其实一直在正常监听。用户看到的就是「双击没反应」。
-// Edge 那边早就加了 --no-proxy-server，这里是同一课的 Go 侧版本。
+// 浏览器那边早就加了 --no-proxy-server，这里是同一课的 Go 侧版本。
 func localClient(timeout time.Duration) *http.Client {
 	return &http.Client{
 		Timeout:   timeout,
@@ -202,17 +238,10 @@ func portFreeOn(host, port string) bool {
 
 // ensurePort 保证有一个能监听的端口，返回最终端口与说明（说明为空表示没动）。
 //
-// issue #1 的「后台服务意外退出」：默认端口被别的进程占着时，网关的
-// ListenAndServe 直接返回 bind 错误，主循环弹出「后台服务意外退出」就把程序关了。
-// 用户重启电脑也没用——占用者每次都比我们起得早，而且他看到的只是一个没有信息量
-// 的框，不知道该关谁。
-//
-// 现在改成：按配置试，被占就往后顺延最多 9 个端口，找到一个就换过去（并通过
-// WB2A_LISTEN 覆盖，不改用户的 config.json）。这样账号页一定能打开，用户至少
-// 能看见发生了什么、能继续切号，而不是对着一个"打不开的程序"。
-//
-// 参数是完整监听地址（config 里的 listen），为的是换端口时保留原主机部分：
-// 只改端口号，别把用户特意开放的局域网监听悄悄收回回环。
+// 默认端口被别的进程占着时，网关的 ListenAndServe 直接返回 bind 错误，主循环
+// 弹出「后台服务意外退出」就把程序关了。现在改成：按配置试，被占就往后顺延
+// 最多 9 个端口，找到一个就换过去（并通过 WB2A_LISTEN 覆盖，不改用户的
+// config.json）。这样账号页一定能打开，用户至少能看见发生了什么、能继续切号。
 func ensurePort(listen string) (string, string) {
 	host, port, err := net.SplitHostPort(listen)
 	if err != nil {
@@ -244,13 +273,15 @@ func explainGwErr(err error) string {
 	case strings.Contains(low, "only one usage of each socket address") ||
 		strings.Contains(low, "address already in use"):
 		return "端口被占用了（可能还有一份管家在后台跑）。\n" +
-			"解决办法：在任务管理器里结束所有 WorkBuddyOne.exe，再重新打开。\n\n" + msg
+			"解决办法：在「活动监视器」里结束所有 WorkBuddyOne 进程，再重新打开。\n\n" + msg
 	case strings.Contains(low, "load config"):
 		return "配置文件读不懂（config.json 可能被改坏了）。\n" +
 			"解决办法：把它删掉或改名，程序会重新生成一份默认配置。\n\n" + msg
-	case strings.Contains(low, "access is denied") || strings.Contains(low, "permission denied"):
-		return "没有写权限（程序目录可能是只读的，或被杀毒软件拦了）。\n" +
-			"解决办法：把程序目录换成当前用户可写的位置，或在杀软里加白名单。\n\n" + msg
+	case strings.Contains(low, "access is denied") || strings.Contains(low, "permission denied") ||
+		strings.Contains(low, "operation not permitted"):
+		return "没有写权限（数据目录可能是只读的，或被系统权限拦了）。\n" +
+			"解决办法：检查 ~/Library/Application Support/WorkBuddyOne 的权限，" +
+			"或在「系统设置 → 隐私与安全性」里放行。\n\n" + msg
 	}
 	return msg
 }
@@ -268,17 +299,19 @@ func waitReady(d time.Duration) bool {
 
 // ── 窗口 ────────────────────────────────────────────────────────────
 
+// openWindow 用本机 Chromium 系浏览器的 --app 模式拉起独立窗口。
+//
+// 每个实例用独立 profile 目录：复用同一目录时 Chrome 会把请求交给已运行的
+// 旧进程，表现成「点了没反应」；退出时删除，不在磁盘上留垃圾。
+// 进程用 Setpgid 放进独立进程组（见 job.go），整组判活、整组收掉。
 func openWindow(url string) {
-	// 每次启动用独立 profile 目录：复用同一目录时 Edge 会把请求交给已运行的旧进程，
-	// 表现成「点了没反应」；退出时删除，不在磁盘上留垃圾。
 	profile := filepath.Join(baseDir(), "data", fmt.Sprintf("browser-%d", os.Getpid()))
 	ensureDir(profile)
 	browserProfile = profile
-	for _, b := range browserCandidates {
-		if _, err := os.Stat(b); err != nil {
+	for _, b := range browserCandidates() {
+		if st, err := os.Stat(b); err != nil || st.IsDir() {
 			continue
 		}
-		// 不要加 HideWindow：会导致 Chromium 把首个窗口建成隐藏状态。
 		cmd := exec.Command(b,
 			"--app="+url,
 			"--user-data-dir="+profile,
@@ -286,12 +319,10 @@ func openWindow(url string) {
 			"--no-first-run",
 			"--no-default-browser-check",
 			"--disable-features=Translate",
-			// 关窗口即退出进程，不在托盘/后台常驻（否则管家永远等不到"窗口关闭"）。
+			// 关窗口即退出进程，不在后台常驻（否则管家永远等不到"窗口关闭"）。
 			"--disable-background-mode",
-			// 全新 profile 首次启动时，Edge 会从系统里的默认浏览器导入扩展和书签：
-			// Tampermonkey、IDM、TeraBox 这些全被搬进来，装完/更新完各自弹一次
-			// 欢迎页——用户看到的就是「莫名启动 Edge 并打开一个奇怪的链接」。
-			// 管家页面是纯 HTML/JS，不需要任何扩展，直接禁用，同时绕过导入流程。
+			// 全新 profile 首次启动时，Chromium 会从系统里的默认浏览器导入扩展和书签，
+			// 各自弹一次欢迎页。管家页面是纯 HTML/JS，不需要任何扩展，直接禁用。
 			"--disable-extensions",
 			"--disable-sync",
 			// 全部请求都在本机回环上：显式关掉系统代理。
@@ -299,185 +330,95 @@ func openWindow(url string) {
 			// 结果窗口打开只剩一行 "upstream connect failed"，页面脚本不执行、心跳不发。
 			"--no-proxy-server",
 		)
-		if err := cmd.Start(); err == nil {
+		if err := startBrowser(cmd); err == nil {
 			browser = cmd
+			// b = /Applications/Google Chrome.app/Contents/MacOS/Google Chrome
+			// 往上三层才是 .app 包，取「Google Chrome」当应用名。
+			appDir := filepath.Dir(filepath.Dir(filepath.Dir(b)))
+			browserAppName = strings.TrimSuffix(filepath.Base(appDir), ".app")
 			winBootAt = time.Now()
-			logf("窗口进程已拉起：pid=%d", cmd.Process.Pid)
-			// 关进 Job：管家无论怎么退出（正常关闭 / 强杀 / 崩溃），
-			// 这个窗口都会被系统一起收走，不会留成孤儿。
-			if jerr := bindBrowserToJob(cmd.Process.Pid); jerr != nil {
-				logf("窗口进程未能绑定到管家：%v", jerr)
-			}
+			logf("窗口进程已拉起：pid=%d pgid=%d（%s）", cmd.Process.Pid, browserPGID, browserAppName)
+			// 起个 goroutine 回收子进程：不 Wait 的话退出后会留僵尸进程，
+			// kill(pid, 0) 会一直说「还活着」，窗口关闭永远检测不到。
+			go func(c *exec.Cmd) { _ = c.Wait() }(cmd)
 			return
 		}
 	}
-	_ = runCmd("rundll32", "url.dll,FileProtocolHandler", url).Start()
+	// 没有可用的 Chromium 系浏览器：退回系统默认浏览器（只能靠心跳判活）。
+	_ = runCmd("open", url).Start()
 }
 
-// ── Win32 ───────────────────────────────────────────────────────────
+// ── macOS 系统交互 ──────────────────────────────────────────────────
 
-var (
-	u32             = syscall.NewLazyDLL("user32.dll")
-	k32             = syscall.NewLazyDLL("kernel32.dll")
-	pEnumWindows    = u32.NewProc("EnumWindows")
-	pGetWindowTextW = u32.NewProc("GetWindowTextW")
-	pGetWindowPID   = u32.NewProc("GetWindowThreadProcessId")
-	pShowWindow     = u32.NewProc("ShowWindow")
-	pSetForeground  = u32.NewProc("SetForegroundWindow")
-	pMessageBoxW    = u32.NewProc("MessageBoxW")
-	pCreateSnapshot = k32.NewProc("CreateToolhelp32Snapshot")
-	pProc32First    = k32.NewProc("Process32FirstW")
-	pProc32Next     = k32.NewProc("Process32NextW")
-
-	// 只认「自己拉起的浏览器进程树」里的窗口。
-	//
-	// 早先按标题子串匹配，把用户自己浏览器里的同名页面也算了进来：用户在
-	// GitHub 上看 Release 页（标题含「WorkBuddy 管家」），管家一启动就对那个
-	// 窗口发 SW_RESTORE（最大化被还原，看着"变小了"），退出时再 WM_CLOSE，
-	// 直接把人家的窗口关掉。窗口归属必须按进程判断，标题只能当辅助条件。
-	winTarget  string
-	winAllowed map[uint32]bool
-	winFound   []uintptr
-
-	enumWindowHandle = syscall.NewCallback(func(h, l uintptr) uintptr {
-		if winAllowed != nil {
-			var pid uint32
-			pGetWindowPID.Call(h, uintptr(unsafe.Pointer(&pid)))
-			if !winAllowed[pid] {
-				return 1
-			}
-		}
-		buf := make([]uint16, 512)
-		pGetWindowTextW.Call(h, uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)))
-		if strings.Contains(syscall.UTF16ToString(buf), winTarget) {
-			winFound = append(winFound, h)
-		}
-		return 1
-	})
-)
-
-// processEntry32 对应 Win32 的 PROCESSENTRY32W，只用到进程号与父进程号。
-type processEntry32 struct {
-	Size            uint32
-	CntUsage        uint32
-	ProcessID       uint32
-	DefaultHeapID   uintptr
-	ModuleID        uint32
-	CntThreads      uint32
-	ParentProcessID uint32
-	PriClassBase    int32
-	Flags           uint32
-	ExeFile         [260]uint16
-}
-
-// descendantPIDs 返回 root 的全部子孙进程（Chromium 的窗口往往挂在子进程上）。
-func descendantPIDs(root uint32) []uint32 {
-	const (
-		th32csSnapProcess = 0x00000002
-		invalidHandle     = ^uintptr(0)
-	)
-	snap, _, _ := pCreateSnapshot.Call(th32csSnapProcess, 0)
-	if snap == 0 || snap == invalidHandle {
-		return nil
-	}
-	defer syscall.CloseHandle(syscall.Handle(snap))
-
-	children := map[uint32][]uint32{}
-	var pe processEntry32
-	pe.Size = uint32(unsafe.Sizeof(pe))
-	ok, _, _ := pProc32First.Call(snap, uintptr(unsafe.Pointer(&pe)))
-	for ok != 0 {
-		children[pe.ParentProcessID] = append(children[pe.ParentProcessID], pe.ProcessID)
-		ok, _, _ = pProc32Next.Call(snap, uintptr(unsafe.Pointer(&pe)))
-	}
-
-	var out []uint32
-	queue := []uint32{root}
-	seen := map[uint32]bool{root: true}
-	for len(queue) > 0 {
-		cur := queue[0]
-		queue = queue[1:]
-		for _, c := range children[cur] {
-			if seen[c] {
-				continue
-			}
-			seen[c] = true
-			out = append(out, c)
-			queue = append(queue, c)
-		}
-	}
-	return out
-}
-
-// browserWindowPIDs 是本次拉起的浏览器进程 + 它的子孙。
-func browserWindowPIDs() []uint32 {
+// activateBrowser 把本次拉起的窗口叫到前台。
+// 用 NSRunningApplication 按 pid 激活（JXA），不会误激活用户自己的 Chrome 窗口。
+func activateBrowser() {
 	if browser == nil || browser.Process == nil {
-		return nil
+		return
 	}
-	root := uint32(browser.Process.Pid)
-	return append([]uint32{root}, descendantPIDs(root)...)
+	pid := browser.Process.Pid
+	js := fmt.Sprintf(`ObjC.import('AppKit');var a=$.NSRunningApplication.runningApplicationWithProcessIdentifier(%d);if(a&&!a.isNil()){a.activateWithOptions(3);}`, pid)
+	_ = exec.Command("osascript", "-l", "JavaScript", "-e", js).Run()
 }
 
-func pidSet(ids []uint32) map[uint32]bool {
-	m := make(map[uint32]bool, len(ids))
-	for _, v := range ids {
-		m[v] = true
-	}
-	return m
-}
-
-func findWindows(part string, allow map[uint32]bool) []uintptr {
-	winTarget = part
-	winAllowed = allow
-	winFound = nil
-	pEnumWindows.Call(enumWindowHandle, 0)
-	return winFound
-}
-
-// ensureVisibleSelf 把自己拉起的那个窗口恢复并提到前台。
-//
-// 无控制台进程拉起 Chromium 时，首个窗口可能继承到隐藏/最小化状态，需要主动
-// SHOW 一下。但只在自家进程树里找——宁可找不到，也不能碰别人的窗口。
-func ensureVisibleSelf(tries int) uintptr {
+// ensureVisibleSelf 确认自己拉起的那个窗口还在，并尝试提到前台。
+// 只看自己的浏览器进程/进程组，绝不碰用户自己的其他浏览器窗口。
+func ensureVisibleSelf(tries int) bool {
 	for i := 0; i < tries; i++ {
-		if hs := findWindows(appTitle, pidSet(browserWindowPIDs())); len(hs) > 0 {
-			h := hs[0]
-			pShowWindow.Call(h, 9) // SW_RESTORE
-			pShowWindow.Call(h, 5) // SW_SHOW
-			pSetForeground.Call(h)
-			return h
+		if browserAlive() {
+			activateBrowser()
+			return true
 		}
 		time.Sleep(500 * time.Millisecond)
 	}
-	return 0
+	return false
 }
 
+// msgBox 用系统弹窗告知致命错误（Finder 启动时没有终端可看日志）。
 func msgBox(text string) {
-	t, _ := syscall.UTF16PtrFromString(text)
-	c, _ := syscall.UTF16PtrFromString(appTitle)
-	pMessageBoxW.Call(0, uintptr(unsafe.Pointer(t)), uintptr(unsafe.Pointer(c)), 0x10)
+	title := strings.ReplaceAll(appTitle, `"`, `\"`)
+	msg := strings.ReplaceAll(text, `"`, `\"`)
+	_ = exec.Command("osascript", "-e",
+		fmt.Sprintf(`display alert "%s" message "%s" as critical buttons {"好"} default button 1`, title, msg),
+	).Run()
 }
+
+var shutdownOnce sync.Once
 
 func shutdown() {
-	if stopAll != nil {
-		stopAll()
-	}
-	// 只结束自己拉起的那个浏览器进程树（走 Job，relaunch 出来的新进程也一并收走）。
-	// 这里刻意不再遍历窗口发 WM_CLOSE：标题相同不代表窗口是我们的，
-	// 用户浏览器里开着同名页面时，那一下会直接关掉用户自己的标签页。
-	killBrowser()
-	time.Sleep(400 * time.Millisecond)
-	if browserProfile != "" {
-		_ = os.RemoveAll(browserProfile)
-	}
-	os.Exit(0)
+	// 退出可能同时从 API（/accounts/api/quit）、主循环（窗口关闭/网关退出）触发；
+	// sync.Once 保证只清理一次，后到的调用方会等这次清理跑完。
+	shutdownOnce.Do(func() {
+		if stopAll != nil {
+			stopAll()
+		}
+		// 只结束自己拉起的那个浏览器进程树（整组 + 本次专属 profile 兜底）。
+		killBrowser()
+		// 等主进程真正退出再删 profile：Chromium 收尾阶段还会往里写文件，
+		// 删早了会留下删了一半的目录（Windows 版靠 Job 立即杀干净，没这个问题）。
+		for i := 0; i < 25; i++ {
+			if browser == nil || browser.Process == nil || !pidAlive(browser.Process.Pid) {
+				break
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		time.Sleep(150 * time.Millisecond)
+		if browserProfile != "" {
+			for i := 0; i < 5; i++ {
+				if os.RemoveAll(browserProfile) == nil {
+					break
+				}
+				time.Sleep(150 * time.Millisecond)
+			}
+		}
+		os.Exit(0)
+	})
 }
 
 // focusExisting 让已经在跑的那个实例把自己的窗口叫到前台。
 //
 // 为什么不让新进程自己去找窗口：只有宿主知道自己拉起了哪个浏览器进程，
-// 新进程手上没有这个信息，只能按标题猜——而标题会撞车（用户浏览器里正好
-// 开着含「WorkBuddy 管家」的页面），一猜就误伤。
+// 新进程手上没有这个信息，只能按标题猜——而标题会撞车。
 func focusExisting() bool {
 	cli := localClient(3 * time.Second)
 	req, err := http.NewRequest(http.MethodPost, baseURL()+"accounts/api/focus", nil)
@@ -496,7 +437,7 @@ func focusExisting() bool {
 	return out.Found
 }
 
-// waitInstanceGone 等既有实例让出端口（它正在关窗口的收尾阶段，最多二十秒）。
+// waitInstanceGone 等既有实例让出端口（它正在关窗口的收尾阶段，最多三十秒）。
 //
 // 用 portFree 而不是 ownInstance 轮询：后者每次要发一次 HTTP、超时 1.5 秒，
 // 这个循环会慢得没法用。
@@ -519,8 +460,8 @@ func waitInstanceGone(d time.Duration) bool {
 
 // cleanStaleBrowserProfiles 清理上次异常退出残留的浏览器临时目录。
 //
-// 每个实例用 data/browser-<pid> 当 Edge 的 user-data-dir，正常退出会删掉；
-// 被任务管理器强杀时残留，而 Edge 会往里写几百 MB 缓存，久了很占地方。
+// 每个实例用 data/browser-<pid> 当浏览器的 user-data-dir，正常退出会删掉；
+// 被强杀时残留，而 Chromium 会往里写几百 MB 缓存，久了很占地方。
 // 只删一小时前的（正在跑的这个按定义还很新），删不掉就跳过。
 func cleanStaleBrowserProfiles() {
 	root := filepath.Join(baseDir(), "data")
@@ -534,8 +475,14 @@ func cleanStaleBrowserProfiles() {
 		if !e.IsDir() || !strings.HasPrefix(e.Name(), "browser-") {
 			continue
 		}
+		// 目录名带属主 pid：属主已不在的目录是上次异常退出（被强杀/崩溃）留下的，
+		// 不用等一小时，立刻清掉。pid 被复用成别的活进程时退回按时间判断。
+		ownerAlive := true
+		if pid, perr := strconv.Atoi(strings.TrimPrefix(e.Name(), "browser-")); perr == nil {
+			ownerAlive = pidAlive(pid)
+		}
 		info, ierr := e.Info()
-		if ierr != nil || info.ModTime().After(cutoff) {
+		if ierr != nil || (ownerAlive && info.ModTime().After(cutoff)) {
 			continue
 		}
 		if os.RemoveAll(filepath.Join(root, e.Name())) == nil {
@@ -574,9 +521,24 @@ func migrateFlat() {
 }
 
 func main() {
+	// AppKit 要求事件循环跑在进程主线程上：主 goroutine 锁住主线程跑 Cocoa
+	// （Dock 图标、菜单栏、Dock 点击/重复打开时的唤出事件），启动和主循环放子 goroutine。
+	runtime.LockOSThread()
+	go runApp()
+	runCocoaApp()
+}
+
+func runApp() {
 	ensureDir(profilesDir())
 	ensureDir(backupDir())
 	ensureDir(filepath.Join(baseDir(), "data"))
+	// GUI 从 Finder / LaunchServices 启动时工作目录是 "/"（只读文件系统），
+	// 而网关默认配置里的 ./auths、./data/state.json、data/usage.json 等都是相对
+	// 路径——面板「添加账号」会报 `mkdir ./auths: read-only file system`。
+	// 对齐 Windows 版「exe 同目录即工作目录」的语义：切到数据目录再启动。
+	if err := os.Chdir(baseDir()); err != nil {
+		logf("切换工作目录到 %s 失败：%v", baseDir(), err)
+	}
 	cleanStaleBrowserProfiles()
 	migrateFlat()
 
@@ -596,15 +558,15 @@ func main() {
 	// 「更新完打不开了」。这是自动更新最容易踩的坑。
 	handoffWait()
 
-	// 老版本留下的 WorkBuddyOne.exe.old 在这里删；旧进程可能还没退干净，
+	// 老版本留下的 WorkBuddyOne.old-* 在这里删；旧进程可能还没退干净，
 	// 删不掉就过一会儿再试，失败的留着不影响使用。
 	go cleanupOldExe()
 
 	// 单实例：已有管家在跑，就把那个窗口叫到前台，不重复占端口。
 	//
-	// 这里绝不能再 openWindow：本进程紧接着就退出了，新开出来的 Edge 窗口
+	// 这里绝不能再 openWindow：本进程紧接着就退出了，新开出来的浏览器窗口
 	// 没有任何进程接管（它的父进程已经没了），于是变成一个关不掉的孤儿窗口。
-	// 用户看到的就是"莫名多出一个 Edge 页面，关也关不掉"。
+	// 用户看到的就是"莫名多出一个浏览器页面，关也关不掉"。
 	if ownInstance() {
 		logf("已有实例运行在 %s，唤出既有窗口", baseURL())
 		if !focusExisting() {
@@ -622,8 +584,6 @@ func main() {
 		}
 	}
 	// 端口被占不再直接退出：换一个能用的端口继续起，账号页至少能打开。
-	// 原来的行为是弹框 + return，用户只看到「后台服务意外退出」，既不知道谁占的，
-	// 也不知道该关谁，重启电脑又因为占用者先起而继续失败（issue #1）。
 	if p, note := ensurePort(cfg.Listen); note != "" {
 		appPort = p
 		listenNote = note
@@ -641,24 +601,23 @@ func main() {
 	if !waitReady(20 * time.Second) {
 		// 只是「没等到就绪」，不是致命错误：网关真正的启动失败会从 gwErr 回来，
 		// 那时才该退出。这里照常开窗——服务可能只是初始化慢（比如客户端正锁着
-		// 对话数据库），页面自己会重试。早先在这里弹框 + 退出，无人值守时
-		// 会卡在一个没人点的对话框上，服务明明活着却用不了。
+		// 对话数据库），页面自己会重试。
 		logf("等待网关就绪超时（继续启动，服务可能仍在初始化）")
 	}
 
 	openWindow(baseURL())
-	logf("已启动：%s（客户端：%s）", baseURL(), findClient())
+	logf("已启动：%s（客户端：%s，数据目录：%s）", baseURL(), findClient(), baseDir())
 
 	go func() {
-		if h := ensureVisibleSelf(30); h != 0 {
-			logf("窗口已显示 hwnd=%d", h)
+		if ensureVisibleSelf(30) {
+			logf("窗口已显示")
 		} else {
 			logf("警告：没有找到窗口")
 		}
 	}()
 
 	// 每天最多静默查一次更新。放在窗口出来之后、延迟几秒，
-	// 不跟启动抢网络和 CPU；查到了只在侧栏亮一行，不会自己动手装。
+	// 不跟启动抢网络和 CPU。
 	go func() {
 		time.Sleep(6 * time.Second)
 		autoCheckOnce()
@@ -669,13 +628,26 @@ func main() {
 	// 切过去就会被要求重新登录。所以这里持续把活动登录态同步进快照。
 	go refreshSnapshotLoop()
 
+	// 收到 SIGTERM/SIGINT（终端 kill、系统关机）时也走正常收尾，别留孤儿窗口。
+	go func() {
+		sig := make(chan os.Signal, 1)
+		signal.Notify(sig, syscall.SIGTERM, syscall.SIGINT)
+		<-sig
+		logf("收到退出信号，收尾退出")
+		shutdown()
+	}()
+
 	ticker := time.NewTicker(3 * time.Second)
 	defer ticker.Stop()
 	for {
 		select {
 		case err := <-gwErr:
-			logf("网关退出：%v", err)
-			msgBox("后台服务意外退出：\n" + explainGwErr(err))
+			if err != nil {
+				logf("网关退出：%v", err)
+				msgBox("后台服务意外退出：\n" + explainGwErr(err))
+			} else {
+				logf("网关已停止，退出")
+			}
 			shutdown()
 		case <-ticker.C:
 			// 优先看浏览器进程：窗口关掉 → 进程退出 → 管家跟着退，不留后台。
@@ -697,47 +669,37 @@ func main() {
 	}
 }
 
-// pidAlive 用 GetExitCodeProcess 判断进程是否还在（STILL_ACTIVE=259）。
+// pidAlive 判断进程是否还活着（kill 0）。
+// 本程序拉起的子进程有 Wait goroutine 回收，退出后这里会变成 false。
 func pidAlive(pid int) bool {
-	const processQueryLimitedInfo = 0x1000
-	const stillActive = 259
-	h, err := syscall.OpenProcess(processQueryLimitedInfo, false, uint32(pid))
-	if err != nil {
+	if pid <= 0 {
 		return false
 	}
-	defer syscall.CloseHandle(h)
-	var code uint32
-	if err := syscall.GetExitCodeProcess(h, &code); err != nil {
-		return false
-	}
-	return code == stillActive
+	err := syscall.Kill(pid, 0)
+	return err == nil || errors.Is(err, syscall.EPERM)
 }
 
 // ── 窗口存活判定 ──────────────────────────────────────────────────────
 //
-// 这一段修的是「第一次启动闪退、第二次才行」。原来的判据只有一个：
-// pidAlive(browser.Process.Pid) 为 false 就认定窗口关了，随即 shutdown()
-// 把整棵进程树杀掉。但 Edge 首次初始化一个全新的 user-data-dir 时会把自己
-// relaunch 一次（旧主进程退出、新进程接管窗口），那个 pid 必然变成「已退出」
-// —— 管家于是亲手关掉了还好好开着的窗口。现场证据：失败那几次的 profile
-// 目录里留着 first_party_sets.db-journal / DIPS-wal，且没有正常退出才会写的
-// Local State，说明进程是被强杀的，不是自己退的；再点一次就好，因为那时
-// profile 已初始化完，不再 relaunch。
+// 这一段修的是「第一次启动闪退、第二次才行」（Windows 版 Edge 自我 relaunch 的
+// 老问题，macOS 的 Chrome 也可能在首次初始化全新 user-data-dir 时重新拉起）。
+// 只按 cmd.Start() 拿到的那个 pid 判活，主进程一退出就会把还开着的窗口
+// 连整组一起杀掉。
 //
 // 现在三重判据，任意一条说明窗口还在就不退出：
 //  1. 当初拉起的主进程还活着；
-//  2. 主进程没了，但 Job 里还有别的进程（relaunch 出来的新主进程/渲染进程）；
+//  2. 主进程没了，但进程组里还有别的进程（渲染/GPU 子进程）；
 //  3. 以上都不成立，但页面最近还在发心跳 —— JS 在跑，窗口就是活的。
 // 宁可晚退几秒，也不能误杀。
 
 const (
-	// 刚拉起的这十秒里 Edge 可能还在初始化、自我重启，不做死亡判定。
+	// 刚拉起的这十秒里浏览器可能还在初始化、自我重启，不做死亡判定。
 	browserGrace = 10 * time.Second
 	// 页面心跳保鲜期：ui.html 每 3 秒 POST 一次 /accounts/api/ping。
 	browserHeartbeatFresh = 20 * time.Second
 )
 
-// jobLiveness 是「Job 里的进程数能否说明窗口还在」的判定核心，独立出来便于测试。
+// jobLiveness 是「进程组里的进程数能否说明窗口还在」的判定核心，独立出来便于测试。
 func jobLiveness(active int, known bool) bool {
 	// 只剩一个成员时主进程已经退了（可能只剩 crashpad-handler 收尾），不算活；
 	// 两个以上（新主进程 + 渲染 + GPU…）才说明窗口有人接管。
@@ -749,7 +711,7 @@ func browserAlive() bool {
 	if browser != nil && browser.Process != nil && pidAlive(browser.Process.Pid) {
 		return true
 	}
-	n, known := jobActiveCount()
+	n, known := groupActiveCount()
 	return jobLiveness(n, known)
 }
 
@@ -772,7 +734,7 @@ func browserWindowGone() bool {
 	if age := time.Since(time.Unix(0, lastSeen.Load())); age < browserHeartbeatFresh {
 		if !winBeatLogged {
 			winBeatLogged = true
-			logf("窗口主进程已退出，但页面 %v 前仍有心跳，判定窗口仍在（Edge 自我重启）",
+			logf("窗口主进程已退出，但页面 %v 前仍有心跳，判定窗口仍在（浏览器自我重启）",
 				age.Round(time.Second))
 		}
 		return false

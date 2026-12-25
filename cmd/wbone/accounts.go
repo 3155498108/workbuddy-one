@@ -1,8 +1,9 @@
 // accounts.go 客户端登录态的扫描、快照与切换。
 //
-// 只搬文件、不解密：客户端把每条产品线的登录态存在
+// 只搬文件、不解密：客户端把每条产品线的登录态存在（macOS）
 //
-//	%LOCALAPPDATA%\CodeBuddyExtension\Data\Public\auth\<product>.info
+//	~/.workbuddy/auth/<product>.info                        （WorkBuddy 5.13.1+）
+//	~/Library/Application Support/CodeBuddyExtension/Data/Public/auth/<product>.info  （5.13 及更早）
 //
 // 其中 account.uid / uin 是明文，accessToken / refreshToken / nickname 是客户端
 // 自己的 AES-GCM 信封。切号 = 把某账号的快照整份覆盖回去，令牌原样搬运。
@@ -16,35 +17,92 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
-	"syscall"
 	"time"
-	"unsafe"
 )
 
-// authDirRel 客户端登录态目录（相对 LOCALAPPDATA）。
-const authDirRel = `CodeBuddyExtension\Data\Public\auth`
+// authDirRel 是当前客户端（5.13.1+）的登录态目录：本机 5.13.1 把凭据从
+// CodeBuddyExtension 迁移到了 ~/.workbuddy/auth（旁边留有 .info.migrated 标记）。
+const authDirRel = ".workbuddy/auth"
+
+// legacyAuthDirRel 是 5.13 及更早版本（以及 CodeBuddyExtension）的旧目录。
+// 两处都可能留着 .info，authDir() 会挑「最近写入的那一处」。
+const legacyAuthDirRel = "Library/Application Support/CodeBuddyExtension/Data/Public/auth"
 
 // accountSnapshotRel 客户端主账号快照：唯一能拿到明文昵称的地方。
-const accountSnapshotRel = `.workbuddy\storage\skeleton\account-snapshot.json`
+const accountSnapshotRel = ".workbuddy/storage/skeleton/account-snapshot.json"
 
 // primaryProduct 主客户端的登录态文件名（不含 .info）。判定「当前账号」时以它为准：
 // 客户端真正在用的就是这条线路，其它受管线路可能是历史残留或旁支。
 const primaryProduct = "workbuddy-desktop"
 
-var clientCandidates = []string{
-	`E:\WorkBuddy\WorkBuddy.exe`,
-	`C:\Program Files\WorkBuddy\WorkBuddy.exe`,
-	`C:\Program Files (x86)\WorkBuddy\WorkBuddy.exe`,
+// clientAppBundle 是 macOS 客户端 .app 的常见安装位置。
+func clientCandidates() []string {
+	home, _ := os.UserHomeDir()
+	out := []string{
+		"/Applications/WorkBuddy.app",
+	}
+	if home != "" {
+		out = append(out, filepath.Join(home, "Applications", "WorkBuddy.app"))
+	}
+	return out
 }
 
-func localAppData() string {
-	if v := os.Getenv("LOCALAPPDATA"); v != "" {
+func userHomeDir() string {
+	if v := os.Getenv("HOME"); v != "" {
 		return v
 	}
-	return filepath.Join(os.Getenv("USERPROFILE"), "AppData", "Local")
+	h, _ := os.UserHomeDir()
+	return h
 }
 
-func authDir() string              { return filepath.Join(localAppData(), authDirRel) }
+// newestInfoMtime 返回目录里最新一份 *.info 的修改时间；没有 .info 文件时 ok=false。
+// 形如 xxx.info.xxxx.observation.json 的旁路文件不算。
+func newestInfoMtime(dir string) (t time.Time, ok bool) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return time.Time{}, false
+	}
+	for _, e := range entries {
+		name := e.Name()
+		if e.IsDir() || !strings.HasSuffix(name, ".info") || strings.Contains(name, ".info.") {
+			continue
+		}
+		if info, ierr := e.Info(); ierr == nil {
+			if !ok || info.ModTime().After(t) {
+				t, ok = info.ModTime(), true
+			}
+		}
+	}
+	return t, ok
+}
+
+// authDir 选出客户端当前真正在用的登录态目录。
+//
+// 5.13.1 起凭据从 CodeBuddyExtension 迁到了 ~/.workbuddy/auth，但老版本用户还在
+// 用旧目录，两处也可能同时存在（迁移后旧目录会留一份过期副本）。规则是看哪边
+// 的 .info 最近被写过——客户端每次续期都会写活动文件，时间戳最可信。
+// 两边都没有 .info 时默认新目录（还没登录，等登录后就有了）。
+func authDir() string {
+	if v := strings.TrimSpace(os.Getenv("WBONE_AUTH_DIR")); v != "" {
+		return v
+	}
+	home := userHomeDir()
+	cur := filepath.Join(home, authDirRel)
+	legacy := filepath.Join(home, legacyAuthDirRel)
+	nt, nok := newestInfoMtime(cur)
+	lt, lok := newestInfoMtime(legacy)
+	switch {
+	case nok && lok:
+		if lt.After(nt) {
+			return legacy
+		}
+		return cur
+	case lok:
+		return legacy
+	default:
+		return cur
+	}
+}
 func profilesDir() string          { return filepath.Join(baseDir(), "profiles") }
 func backupDir() string            { return filepath.Join(baseDir(), "backup") }
 func profileDir(uid string) string { return filepath.Join(profilesDir(), uid) }
@@ -185,37 +243,14 @@ func copyFileAtomic(src, dst string) error {
 	return moveReplace(tmp, dst)
 }
 
-// moveReplace 用 MoveFileEx 覆盖式移动（os.Rename 在目标存在时会失败）。
+// moveReplace 覆盖式移动。Unix 的 rename(2) 本身就是原子替换，目标存在也能覆盖。
 func moveReplace(src, dst string) error {
-	srcp, err := syscall.UTF16PtrFromString(src)
-	if err != nil {
-		return err
-	}
-	dstp, err := syscall.UTF16PtrFromString(dst)
-	if err != nil {
-		return err
-	}
-	proc := syscall.NewLazyDLL("kernel32.dll").NewProc("MoveFileExW")
-	const replaceExisting = 0x1
-	const writeThrough = 0x8
-	r, _, e := proc.Call(uintptr(unsafe.Pointer(srcp)), uintptr(unsafe.Pointer(dstp)),
-		uintptr(replaceExisting|writeThrough))
-	if r == 0 {
-		if err2 := os.Rename(src, dst); err2 == nil {
-			return nil
-		}
-		return fmt.Errorf("替换文件失败: %v", e)
-	}
-	return nil
+	return os.Rename(src, dst)
 }
 
 // primaryIdentity 读当前主账号的明文 uid 与昵称。
 func primaryIdentity() (uid, nickname string) {
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return "", ""
-	}
-	raw, err := os.ReadFile(filepath.Join(home, accountSnapshotRel))
+	raw, err := os.ReadFile(filepath.Join(userHomeDir(), accountSnapshotRel))
 	if err != nil {
 		return "", ""
 	}
@@ -505,36 +540,41 @@ func switchTo(uid string) error {
 	return nil
 }
 
-// ── 客户端控制 ──────────────────────────────────────────────────────
+// ── 客户端控制（macOS） ─────────────────────────────────────────────
+
+// clientProcessPattern 匹配 WorkBuddy 主进程。Electron 主进程与它拉起的
+// daemon 进程命令行里都带 `WorkBuddy.app/Contents/MacOS/`，pgrep -f 一次全中。
+const clientProcessPattern = `WorkBuddy.app/Contents/MacOS/`
 
 func findClient() string {
-	for _, p := range clientCandidates {
-		if _, err := os.Stat(p); err == nil {
+	for _, p := range clientCandidates() {
+		if st, err := os.Stat(p); err == nil && st.IsDir() {
 			return p
 		}
 	}
 	return ""
 }
 
-// runCmd 启动外部命令并隐藏控制台窗口。
-// 本程序是无控制台 GUI 进程，直接 exec tasklist/taskkill 会额外弹出黑框控制台。
 func runCmd(name string, args ...string) *exec.Cmd {
-	cmd := exec.Command(name, args...)
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000}
-	return cmd
+	return exec.Command(name, args...)
 }
 
 func clientRunning() bool {
-	out, err := runCmd("tasklist", "/FI", "IMAGENAME eq WorkBuddy.exe", "/NH").Output()
-	if err != nil {
-		return false
-	}
-	return strings.Contains(strings.ToLower(string(out)), "workbuddy.exe")
+	return runCmd("pgrep", "-f", clientProcessPattern).Run() == nil
 }
 
+// killClient 先礼后兵：SIGTERM 让 Electron 正常收尾（它退出时可能回写凭据），
+// 最多等 4.5 秒还不退再 SIGKILL。
 func killClient() {
-	_ = runCmd("taskkill", "/F", "/IM", "WorkBuddy.exe").Run()
-	for i := 0; i < 40; i++ {
+	_ = runCmd("pkill", "-TERM", "-f", clientProcessPattern).Run()
+	for i := 0; i < 30; i++ {
+		if !clientRunning() {
+			return
+		}
+		time.Sleep(150 * time.Millisecond)
+	}
+	_ = runCmd("pkill", "-KILL", "-f", clientProcessPattern).Run()
+	for i := 0; i < 20; i++ {
 		if !clientRunning() {
 			return
 		}
@@ -542,13 +582,14 @@ func killClient() {
 	}
 }
 
+// restartClient 通过 LaunchServices 拉起 .app（`open -na` 强制新实例，
+// 避免旧实例还没退干净时只把旧窗口叫到前台）。
 func restartClient() error {
-	exe := findClient()
-	if exe == "" {
-		return fmt.Errorf("没找到 WorkBuddy.exe，请手动启动客户端")
+	app := findClient()
+	if app == "" {
+		return fmt.Errorf("没找到 WorkBuddy.app，请手动启动客户端")
 	}
-	cmd := exec.Command(exe)
-	cmd.Dir = filepath.Dir(exe)
+	cmd := exec.Command("open", "-na", app)
 	return cmd.Start()
 }
 

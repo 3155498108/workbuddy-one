@@ -59,21 +59,21 @@ func TestVersionLess(t *testing.T) {
 	}
 }
 
-// TestPickAsset 资产列表里混着源码包和其他文件时，必须只挑 Windows 包，
+// TestPickAsset 资产列表里混着源码包和其他文件时，必须只挑 macOS 包，
 // 并且挑版本最高的那个——挑错了会把源码包当程序下载下来。
 func TestPickAsset(t *testing.T) {
 	rel := &ghRelease{
 		Tag: "v1.0.3",
 		Assets: []ghAsset{
 			{Name: "Source code (zip)", Size: 10, URL: "u0"},
-			{Name: "WorkBuddyOne-v1.0.2-win64.zip", Size: 200, URL: "u1"},
-			{Name: "WorkBuddyOne-v1.0.10-win64.zip", Size: 300, URL: "u2"},
+			{Name: "WorkBuddyOne-v1.0.2-macos.zip", Size: 200, URL: "u1"},
+			{Name: "WorkBuddyOne-v1.0.10-macos.zip", Size: 300, URL: "u2"},
 			{Name: "SHA256-1.0.10.txt", Size: 80, URL: "u3"},
-			{Name: "WorkBuddyOne-v1.0.3-win64.zip.sig", Size: 5, URL: "u4"},
+			{Name: "WorkBuddyOne-v1.0.3-macos.zip.sig", Size: 5, URL: "u4"},
 		},
 	}
 	name, url, size := pickAsset(rel)
-	if name != "WorkBuddyOne-v1.0.10-win64.zip" || url != "u2" || size != 300 {
+	if name != "WorkBuddyOne-v1.0.10-macos.zip" || url != "u2" || size != 300 {
 		t.Fatalf("pickAsset=%q,%q,%d", name, url, size)
 	}
 }
@@ -81,7 +81,7 @@ func TestPickAsset(t *testing.T) {
 func TestPickAssetEmpty(t *testing.T) {
 	rel := &ghRelease{Tag: "v1.0.3", Assets: []ghAsset{{Name: "source.zip", URL: "u"}}}
 	if name, _, _ := pickAsset(rel); name != "" {
-		t.Fatalf("没有 Windows 包时应返回空，得到 %q", name)
+		t.Fatalf("没有 macOS 包时应返回空，得到 %q", name)
 	}
 }
 
@@ -135,10 +135,10 @@ func TestReleaseForTag(t *testing.T) {
 		t.Errorf("Tag=%q", rel.Tag)
 	}
 	name, url, _ := pickAsset(rel)
-	if name != "WorkBuddyOne-v1.2.3-win64.zip" {
+	if name != "WorkBuddyOne-v1.2.3-macos.zip" {
 		t.Errorf("asset 名拼错：%q", name)
 	}
-	if !strings.HasSuffix(url, "/releases/download/v1.2.3/WorkBuddyOne-v1.2.3-win64.zip") {
+	if !strings.HasSuffix(url, "/releases/download/v1.2.3/WorkBuddyOne-v1.2.3-macos.zip") {
 		t.Errorf("下载地址拼错：%q", url)
 	}
 }

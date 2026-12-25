@@ -18,108 +18,22 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"syscall"
+	"strings"
 	"time"
-	"unsafe"
 )
 
 // ── 系统自带 SQLite ────────────────────────────────────────────────
 //
-// 为了改一个字段去引一个 10MB 的纯 Go SQLite 驱动不划算。Windows 10 1803+
-// 自带 winsqlite3.dll，导出的就是标准 sqlite3_* 接口，够用且不增加体积。
-
-var (
-	sqliteDLL     = syscall.NewLazyDLL("winsqlite3.dll")
-	sqliteOpen    = sqliteDLL.NewProc("sqlite3_open")
-	sqliteClose   = sqliteDLL.NewProc("sqlite3_close")
-	sqliteExec    = sqliteDLL.NewProc("sqlite3_exec")
-	sqliteErrmsg  = sqliteDLL.NewProc("sqlite3_errmsg")
-	sqliteChanges = sqliteDLL.NewProc("sqlite3_changes")
-	sqliteFree    = sqliteDLL.NewProc("sqlite3_free")
-)
-
-type sqliteDB struct{ h uintptr }
-
-func openSQLite(path string) (*sqliteDB, error) {
-	if err := sqliteDLL.Load(); err != nil {
-		return nil, fmt.Errorf("系统没有可用的 SQLite 组件：%w", err)
-	}
-	cs, err := syscall.BytePtrFromString(path)
-	if err != nil {
-		return nil, err
-	}
-	var h uintptr
-	rc, _, _ := sqliteOpen.Call(uintptr(unsafe.Pointer(cs)), uintptr(unsafe.Pointer(&h)))
-	if rc != 0 {
-		return nil, fmt.Errorf("打开数据库失败（错误码 %d）", rc)
-	}
-	d := &sqliteDB{h: h}
-	// 客户端可能正握着库：给足等待时间，别让同步因为一把锁直接失败。
-	_ = d.exec("PRAGMA busy_timeout = 8000")
-	return d, nil
-}
-
-func (d *sqliteDB) exec(sql string) error {
-	cs, err := syscall.BytePtrFromString(sql)
-	if err != nil {
-		return err
-	}
-	var errPtr uintptr
-	rc, _, _ := sqliteExec.Call(d.h, uintptr(unsafe.Pointer(cs)), 0, 0,
-		uintptr(unsafe.Pointer(&errPtr)))
-	if rc == 0 {
-		return nil
-	}
-	msg := ""
-	if errPtr != 0 {
-		msg = cString(errPtr)
-		sqliteFree.Call(errPtr)
-	}
-	if msg == "" && d != nil {
-		if p, _, _ := sqliteErrmsg.Call(d.h); p != 0 {
-			msg = cString(p)
-		}
-	}
-	if msg == "" {
-		msg = fmt.Sprintf("错误码 %d", rc)
-	}
-	return fmt.Errorf("%s", msg)
-}
-
-func (d *sqliteDB) changes() int {
-	n, _, _ := sqliteChanges.Call(d.h)
-	return int(n)
-}
-
-func (d *sqliteDB) close() {
-	if d != nil && d.h != 0 {
-		sqliteClose.Call(d.h)
-		d.h = 0
-	}
-}
-
-func cString(p uintptr) string {
-	n := 0
-	for *(*byte)(unsafe.Pointer(p + uintptr(n))) != 0 {
-		n++
-	}
-	return string(unsafe.Slice((*byte)(unsafe.Pointer(p)), n))
-}
+// 为了改一个字段去引一个 10MB 的纯 Go SQLite 驱动不划算。macOS 自带
+// /usr/bin/sqlite3（BSD 工具的一部分），能力与官方 CLI 完全一致，够用且不增加体积；
+// 走子进程还免掉了 cgo，交叉编译通用二进制时零依赖（见 sqlite_darwin.go）。
 
 // ── 会话归属 ────────────────────────────────────────────────────────
 
 var uidPattern = regexp.MustCompile(`^[0-9a-zA-Z_-]{8,64}$`)
 
-func userHome() string {
-	if v := os.Getenv("USERPROFILE"); v != "" {
-		return v
-	}
-	h, _ := os.UserHomeDir()
-	return h
-}
-
 func workbuddyDBPath() string {
-	return filepath.Join(userHome(), ".workbuddy", "workbuddy.db")
+	return filepath.Join(userHomeDir(), ".workbuddy", "workbuddy.db")
 }
 
 // convStat 是某个账号名下有多少条本地会话。
@@ -230,40 +144,49 @@ func claimConversationsAt(path, uid string) (claimResult, error) {
 	}
 	defer d.close()
 
-	// WAL 模式下并发的读不会挡写；用 IMMEDIATE 明确拿写锁，避免半路被别人插进来。
-	if err := d.exec("BEGIN IMMEDIATE"); err != nil {
-		return res, err
-	}
-	fail := func(err error) (claimResult, error) {
-		_ = d.exec("ROLLBACK")
-		return claimResult{}, err
-	}
+	u := escapeSQL(uid)
+	sessSQL := fmt.Sprintf(`UPDATE sessions SET user_id = '%s'
+		WHERE transport = 'local' AND (user_id IS NULL OR user_id <> '%s');
+		SELECT changes();`, u, u)
+	spaceSQL := fmt.Sprintf(`UPDATE spaces SET user_id = '%s'
+		WHERE transport = 'local' AND (user_id IS NULL OR user_id <> '%s');
+		SELECT changes();`, u, u)
 
-	q := fmt.Sprintf(`UPDATE sessions SET user_id = '%s'
-		WHERE transport = 'local' AND (user_id IS NULL OR user_id <> '%s')`,
-		escapeSQL(uid), escapeSQL(uid))
-	if err := d.exec(q); err != nil {
-		return fail(err)
+	// 一个脚本、一条连接、一个 IMMEDIATE 事务：两条 UPDATE 要么一起生效、
+	// 要么一起回滚。sqlite3 CLI 遇错即停（-bail）。
+	hasSpaces := tableExists(d, "spaces")
+	script := func(withSpaces bool) ([]string, error) {
+		var b strings.Builder
+		b.WriteString("BEGIN IMMEDIATE;\n")
+		b.WriteString(sessSQL)
+		b.WriteString("\n")
+		if withSpaces {
+			b.WriteString(spaceSQL)
+			b.WriteString("\n")
+		}
+		b.WriteString("COMMIT;\n")
+		return d.script(b.String())
 	}
-	res.Sessions = d.changes()
-
-	// 空间归户：老版本客户端没有这张表，有才改（不能因为缺表把整个同步判失败）。
-	// 万一改不动（列名变化等），只降级成「和旧版一样只归会话」，并在结果里带出原因，
-	// 不做整体回滚——否则用户连原有的会话归户都拿不到。
-	if tableExists(d, "spaces") {
-		sq := fmt.Sprintf(`UPDATE spaces SET user_id = '%s'
-			WHERE transport = 'local' AND (user_id IS NULL OR user_id <> '%s')`,
-			escapeSQL(uid), escapeSQL(uid))
-		if err := d.exec(sq); err != nil {
+	lines, err := script(hasSpaces)
+	if err != nil && hasSpaces {
+		// 空间归户：老版本客户端没有这张表，有才改；万一改不动（列名变化等），
+		// 只降级成「和旧版一样只归会话」，并在结果里带出原因，不做整体回滚——
+		// 否则用户连原有的会话归户都拿不到。
+		if r2, e2 := script(false); e2 != nil {
+			return res, err // 会话那句本身也失败了，报原始错误
+		} else {
+			res.Sessions = atoiLine(r2, 0)
 			res.SpaceErr = err.Error()
 			logf("对话同步：空间归户失败（会话已归户）：%v", err)
-		} else {
-			res.Spaces = d.changes()
+			return res, nil
 		}
 	}
-
-	if err := d.exec("COMMIT"); err != nil {
-		return fail(err)
+	if err != nil {
+		return res, err
+	}
+	res.Sessions = atoiLine(lines, 0)
+	if hasSpaces {
+		res.Spaces = atoiLine(lines, 1)
 	}
 	return res, nil
 }
@@ -283,40 +206,6 @@ func escapeSQL(s string) string {
 		out = append(out, r)
 	}
 	return string(out)
-}
-
-// queryRows 执行查询并把结果按字符串取回来（只用于统计，量很小）。
-func queryRows(d *sqliteDB, sql string) ([][]string, error) {
-	cs, err := syscall.BytePtrFromString(sql)
-	if err != nil {
-		return nil, err
-	}
-	var rows [][]string
-	cb := syscall.NewCallback(func(_ uintptr, argc uintptr, argv uintptr, _ uintptr) uintptr {
-		vals := (*[16]uintptr)(unsafe.Pointer(argv))[:argc:argc]
-		row := make([]string, 0, len(vals))
-		for _, v := range vals {
-			if v == 0 {
-				row = append(row, "")
-			} else {
-				row = append(row, cString(v))
-			}
-		}
-		rows = append(rows, row)
-		return 0
-	})
-	var errPtr uintptr
-	rc, _, _ := sqliteExec.Call(d.h, uintptr(unsafe.Pointer(cs)), cb, 0,
-		uintptr(unsafe.Pointer(&errPtr)))
-	if rc != 0 {
-		msg := "查询失败"
-		if errPtr != 0 {
-			msg = cString(errPtr)
-			sqliteFree.Call(errPtr)
-		}
-		return nil, fmt.Errorf("%s", msg)
-	}
-	return rows, nil
 }
 
 // backupDBOnce 每天最多留一份数据库备份，避免目录膨胀。
@@ -391,4 +280,5 @@ func syncAfterSwitch(uid string) {
 		logf("对话同步失败：%v", err)
 		return
 	}
-	logf("对话同步：%d 条本地会话、%d 个空间已归到 %s", res.Sessions, res.Spaces, shortUID(uid))}
+	logf("对话同步：%d 条本地会话、%d 个空间已归到 %s", res.Sessions, res.Spaces, shortUID(uid))
+}
