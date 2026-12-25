@@ -25,7 +25,9 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -519,6 +521,14 @@ func migrateFlat() {
 }
 
 func main() {
+	// AppKit 要求事件循环跑在进程主线程上：主 goroutine 锁住主线程跑 Cocoa
+	// （Dock 图标、菜单栏、Dock 点击/重复打开时的唤出事件），启动和主循环放子 goroutine。
+	runtime.LockOSThread()
+	go runApp()
+	runCocoaApp()
+}
+
+func runApp() {
 	ensureDir(profilesDir())
 	ensureDir(backupDir())
 	ensureDir(filepath.Join(baseDir(), "data"))
@@ -617,6 +627,15 @@ func main() {
 	// 但它只写活动的 .info，不写我们的 profiles/ 快照。切号时快照里若是旧的，
 	// 切过去就会被要求重新登录。所以这里持续把活动登录态同步进快照。
 	go refreshSnapshotLoop()
+
+	// 收到 SIGTERM/SIGINT（终端 kill、系统关机）时也走正常收尾，别留孤儿窗口。
+	go func() {
+		sig := make(chan os.Signal, 1)
+		signal.Notify(sig, syscall.SIGTERM, syscall.SIGINT)
+		<-sig
+		logf("收到退出信号，收尾退出")
+		shutdown()
+	}()
 
 	ticker := time.NewTicker(3 * time.Second)
 	defer ticker.Stop()

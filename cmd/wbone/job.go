@@ -8,6 +8,8 @@
 //
 // 另外按「本次启动专属的 --user-data-dir」兜底 pkill 一次：万一 Chrome 把自己
 // relaunch 到了新会话/新进程组，它命令行里仍带着这个唯一目录名，跑不掉。
+// 实测被 SIGTERM 的 Chrome 偶尔会带 `--restart` 自拉起（新进程组），所以收尸
+// 不是一次性动作：静默 500ms 内没有新进程才算干净。
 package main
 
 import (
@@ -59,35 +61,86 @@ func groupActiveCount() (int, bool) {
 	return n, true
 }
 
-// killBrowser 收掉整棵浏览器进程树。
+// profilePids 返回命令行里带着本次专属 --user-data-dir 的进程 pid。
+// 用 pgrep 而不是自己扫进程表：macOS 自带、零依赖，且不会匹配到别的窗口
+// （目录名带本次 pid，全局唯一）。
+func profilePids(pat string) []string {
+	if pat == "" {
+		return nil
+	}
+	out, err := exec.Command("pgrep", "-f", pat).Output()
+	if err != nil {
+		return nil
+	}
+	var pids []string
+	for _, ln := range strings.Split(string(out), "\n") {
+		if s := strings.TrimSpace(ln); s != "" {
+			pids = append(pids, s)
+		}
+	}
+	return pids
+}
+
+// killBrowser 收掉整棵浏览器进程树，并防住 Chrome 的 `--restart` 自拉起。
 //
-// 优先整组 SIGTERM（Chrome 能正常退出、写回 profile），200ms 后还在就 SIGKILL；
+// 优先整组 SIGTERM（Chrome 能正常退出、写回 profile），短暂等待后退 SIGKILL；
 // 再用本次唯一的 user-data-dir 兜底 pkill，覆盖 relaunch 到别的进程组的情况。
+// 最后持续观察最多 2 秒：还有带该 profile 的进程就继续补刀，静默 500ms 才算完。
 func killBrowser() {
 	pgid := browserPGID
 	if pgid <= 0 && browser != nil && browser.Process != nil {
 		pgid = browser.Process.Pid
 	}
-	if pgid > 0 {
-		_ = syscall.Kill(-pgid, syscall.SIGTERM)
-	}
+	pat := ""
 	if browserProfile != "" {
-		// 唯一目录名只属于本次拉起的窗口，不会误伤用户自己的浏览器。
-		pat := regexp.QuoteMeta("--user-data-dir=" + browserProfile)
-		_ = exec.Command("pkill", "-TERM", "-f", pat).Run()
+		pat = regexp.QuoteMeta("--user-data-dir=" + browserProfile)
 	}
-	if pgid > 0 {
-		for i := 0; i < 10; i++ {
-			if syscall.Kill(-pgid, 0) != nil {
-				break
-			}
-			time.Sleep(30 * time.Millisecond)
+	// 注意：pkill 的 pattern 前面别加参数（macOS pkill 没有 `--` 约定），
+	// 目录名里的特殊字符已用 regexp.QuoteMeta 转义。
+	groupAlive := func() bool { return pgid > 0 && syscall.Kill(-pgid, 0) == nil }
+	killGroup := func(sig syscall.Signal) {
+		if pgid > 0 {
+			_ = syscall.Kill(-pgid, sig)
 		}
-		_ = syscall.Kill(-pgid, syscall.SIGKILL)
 	}
-	if browserProfile != "" {
-		pat := regexp.QuoteMeta("--user-data-dir=" + browserProfile)
-		_ = exec.Command("pkill", "-KILL", "-f", pat).Run()
+	killProfile := func(sigName string) {
+		if pat != "" {
+			_ = exec.Command("pkill", "-"+sigName, "-f", pat).Run()
+		}
+	}
+
+	// 1) 先礼：整组 SIGTERM + profile 兜底 TERM，给 Chrome 400ms 正常收尾。
+	killGroup(syscall.SIGTERM)
+	killProfile("TERM")
+	for i := 0; i < 8; i++ {
+		if !groupAlive() && len(profilePids(pat)) == 0 {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	// 2) 后兵：SIGKILL 整组 + profile。
+	killGroup(syscall.SIGKILL)
+	killProfile("KILL")
+
+	// 3) 防 `--restart` 自拉起：最多观察 2 秒，有就再杀；连续 500ms 干净才结束。
+	deadline := time.Now().Add(2 * time.Second)
+	quietSince := time.Now()
+	for time.Now().Before(deadline) {
+		alive := false
+		if groupAlive() {
+			alive = true
+			_ = syscall.Kill(-pgid, syscall.SIGKILL)
+		}
+		if pids := profilePids(pat); len(pids) > 0 {
+			alive = true
+			killProfile("KILL")
+		}
+		if alive {
+			quietSince = time.Now()
+		} else if time.Since(quietSince) >= 500*time.Millisecond {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
 	}
 	if browser != nil && browser.Process != nil {
 		_ = browser.Process.Kill()

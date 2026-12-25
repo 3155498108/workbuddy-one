@@ -35,6 +35,12 @@ open /Applications/WorkBuddyOne.app
 - 程序是 universal 二进制（arm64 + amd64），Intel 与 Apple Silicon 都能跑；
 - 数据读写只需要 macOS 自带的 `/usr/bin/sqlite3`。
 
+装好后你会在**启动台 / 应用程序**里看到「WorkBuddy 管家」（运行期间 Dock 和 Cmd+Tab 里也有它）：
+
+- 点击 Dock 图标（或再次从启动台/Spotlight 打开）会把管家窗口叫到前台；
+- 菜单栏「WorkBuddy 管家 → 显示窗口 `Cmd+0`」「退出 WorkBuddy 管家 `Cmd+Q`」；
+- 管家界面本身是 Chrome/Edge 的 `--app` 独立窗口，所以 Dock 里同时会看到浏览器图标。
+
 首次运行会在数据目录生成 `config.json`（含随机 `sk-` 密钥）、`profiles/`、`backup/`、`data/`。
 
 ### 数据放在哪
@@ -150,7 +156,7 @@ macOS 版适配：
 
 | 位置 | Windows 原版 | macOS 版 |
 | --- | --- | --- |
-| `cmd/wbone/main.go` | Win32 API 枚举窗口 / 进程树、`MessageBoxW` | 进程组判活 + JXA `NSRunningApplication` 激活窗口 + `osascript` 弹窗 |
+| `cmd/wbone/main.go` + `cocoa_darwin.m` | Win32 API 枚举窗口 / 进程树、`MessageBoxW` | AppKit 菜单栏 / Dock 图标 / 重新打开唤出 + 进程组判活 + JXA `NSRunningApplication` 激活窗口 + `osascript` 弹窗 |
 | `cmd/wbone/job.go` | Job Object `KILL_ON_JOB_CLOSE` | `Setpgid` 独立进程组 + `pgrep -g` 计数 + `kill(-pgid)` / 专属 profile `pkill` |
 | `cmd/wbone/accounts.go` | `%LOCALAPPDATA%\CodeBuddyExtension\...`、`tasklist`/`taskkill`、`MoveFileExW` | `~/.workbuddy/auth/`（5.13.1+，自动回退旧目录 `~/Library/Application Support/CodeBuddyExtension/...`）、`pgrep`/`pkill`、`open -na WorkBuddy.app`、`os.Rename` |
 | `cmd/wbone/convsync.go` + `sqlite_darwin.go` | `winsqlite3.dll` 系统调用 | `/usr/bin/sqlite3` CLI（`BEGIN IMMEDIATE` 脚本一次执行，无 cgo） |
@@ -164,7 +170,7 @@ macOS 版适配：
 
 ## 构建
 
-需要 Go 1.22+（开发时用 1.26），在 macOS 上执行：
+需要 Go 1.22+（开发时用 1.26）和 Xcode Command Line Tools（提供 `clang`，用来编译 Dock 图标/菜单栏用的 AppKit 胶水 `cocoa_darwin.m`），在 macOS 上执行：
 
 ```bash
 chmod +x scripts/build-macos.sh
@@ -173,7 +179,7 @@ chmod +x scripts/build-macos.sh
 
 脚本会：
 
-1. `CGO_ENABLED=0` 交叉编译 `darwin/arm64` 与 `darwin/amd64` 两份二进制，再 `lipo` 合成 universal；
+1. 用 `clang -arch` 交叉编译 `darwin/arm64` 与 `darwin/amd64` 两份二进制（只有 AppKit 胶水走 cgo，其余纯 Go），再 `lipo` 合成 universal；
 2. 断言二进制里含源码版本号 `appVersion`；
 3. 组装 `dist/WorkBuddyOne.app`（`packaging/macos/Info.plist` 注入版本、`AppIcon.icns` 由原 `app.ico` 转出）；
 4. `codesign --force --deep --sign -` 做 ad-hoc 签名并校验；

@@ -25,10 +25,15 @@ echo "==> WorkBuddyOne macOS v$VER"
 rm -rf "$BUILD" "$DIST"
 mkdir -p "$BUILD" "$DIST"
 
-# 纯 Go + 系统 sqlite3 CLI，无 cgo：可以直接交叉编译再 lipo 合成。
+# 唯一需要 cgo 的地方是 AppKit 胶水（Dock 图标/菜单栏/重新打开事件，见 cmd/wbone/cocoa_darwin.m）；
+# 数据访问仍是系统 sqlite3 CLI，不依赖第三方库。交叉编译靠 clang -arch。
 for arch in arm64 amd64; do
   echo "==> build $arch"
-  CGO_ENABLED=0 GOOS=darwin GOARCH=$arch \
+  case "$arch" in
+    arm64) ccarch=arm64 ;;
+    amd64) ccarch=x86_64 ;;
+  esac
+  CGO_ENABLED=1 GOOS=darwin GOARCH=$arch CC="clang -arch $ccarch" \
     go build -trimpath -ldflags "-s -w" -o "$BUILD/WorkBuddyOne-$arch" ./cmd/wbone
 done
 
